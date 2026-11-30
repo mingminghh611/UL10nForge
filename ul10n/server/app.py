@@ -436,7 +436,7 @@ def create_app(
         sf_key = (pid, text)
         is_leader, sf_evt = svc.acquire_singleflight(sf_key)
         if not is_leader:
-            sf_evt.wait(timeout=30.0)
+            sf_evt.wait(timeout=40.0)
             cached = svc.get_cached_entry(pid, text) or store.get_by_original(text)
             if cached and cached.status == STATUS_SKIPPED:
                 return text
@@ -1976,10 +1976,14 @@ def create_app(
         else:
             if old.translate_role.mode == "local" and updated.translate_role.mode == "api":
                 await asyncio.to_thread(svc.runtime.stop_role, "translate")
+            elif old.translate_role != updated.translate_role:
+                await asyncio.to_thread(svc.runtime.invalidate_client_pool, "translate")
             if (updated.disable_reasoning and not old.disable_reasoning) or (
                 old.reason_role.mode == "local" and updated.reason_role.mode == "api"
             ):
                 await asyncio.to_thread(svc.runtime.stop_role, "reason")
+            elif old.reason_role != updated.reason_role:
+                await asyncio.to_thread(svc.runtime.invalidate_client_pool, "reason")
         if old.overlay_hotkey != updated.overlay_hotkey and svc.overlay is not None:
             try:
                 svc.overlay.update_hotkey(updated.overlay_hotkey)

@@ -365,7 +365,9 @@ class TranslationPipeline:
                 short_ui=short_ui,
             )
             temp = base_temp if attempt == 0 else max(0.1, base_temp * 0.5)
-            dyn_max = max(160, min(int(self.max_tokens), max(len(masked_src) * 3 + 128, 192)))
+            min_floor = 512 if getattr(client, "is_cloud", False) else 192
+            cap_max = max(int(self.max_tokens), min_floor)
+            dyn_max = max(min_floor, min(cap_max, max(len(masked_src) * 3 + 128, min_floor)))
             res = client.chat(messages, temperature=temp, max_tokens=dyn_max)
             cleaned = clean_model_output(res.content)
             unmasked = restore_inline_markup(cleaned, outer_tags, frozen_tokens)

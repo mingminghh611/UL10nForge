@@ -346,12 +346,14 @@ class LlamaRuntimeManager:
             # Evict stale pooled clients for the same role/live flag if endpoint changed
             stale_keys = [k for k in self._client_pool if k[0] == role and k[5] == live and k != key]
             stale_clients = [self._client_pool.pop(k) for k in stale_keys]
+            is_live_api = live and mode == "api"
             client = LLMClient(
                 base_url,
                 api_key,
                 model,
-                timeout=25.0 if live else 90.0,
-                max_retries=1 if live else None,
+                timeout=(35.0 if is_live_api else (25.0 if live else 90.0)),
+                max_retries=(2 if is_live_api else (1 if live else None)),
+                max_concurrency=(4 if is_live_api else (6 if mode == "api" else 0)),
             )
             setattr(client, "_pooled", True)
             self._client_pool[key] = client
@@ -514,6 +516,18 @@ class LlamaRuntimeManager:
 
         proc.terminate()
         raise RuntimeError(f"本地模型启动超时（{model_path.name}）。")
+
+    def invalidate_client_pool(self, role: str | None = None) -> None:
+        """Close and evict pooled HTTP clients (e.g. after API settings change)."""
+        with self._lock:
+            if role is None:
+                stale = list(self._client_pool.values())
+                self._client_pool.clear()
+            else:
+                keys = [k for k in self._client_pool if k[0] == role]
+                stale = [self._client_pool.pop(k) for k in keys]
+        for sc in stale:
+            sc.close()
 
     def stop_role(self, role: str) -> None:
         with self._lock:

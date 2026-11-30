@@ -1395,7 +1395,7 @@ function renderSettings() {
   renderRuntime();
 }
 
-async function saveSettingsFromUI() {
+async function saveSettingsFromUI({ silent = false } = {}) {
   const mode = $("#seg-mode button.active")?.dataset.val || "local";
   const hardware_mode = $("#seg-hardware button.active")?.dataset.val || "auto";
   const theme = $("#seg-theme button.active")?.dataset.val || "dark";
@@ -1437,10 +1437,14 @@ async function saveSettingsFromUI() {
     state.settings = res.settings;
     state.runtime = res.runtime;
     renderSettings();
-    sfx.save();
-    toast("设置已保存并立即生效");
+    if (!silent) {
+      sfx.save();
+      toast("设置已保存并立即生效");
+    }
+    return true;
   } catch (err) {
     toast(err.message, "err");
+    return false;
   }
 }
 
@@ -2507,8 +2511,14 @@ function bindEvents() {
           api_key: $("#api-tr-key").value.trim(),
         },
       });
+      // Auto-save working cloud API config so users (especially Core edition) never leave mode stuck on "local"
+      const saved = await saveSettingsFromUI({ silent: true });
       sfx.save();
-      toast(`翻译接口连接成功：${res.reply}`);
+      toast(
+        saved
+          ? `翻译接口连接成功，已自动保存云端配置：${res.reply}`
+          : `翻译接口连接成功：${res.reply}`
+      );
     } catch (err) {
       toast(err.message, "err");
     } finally {
@@ -2535,8 +2545,13 @@ function bindEvents() {
           api_key: rsKey || $("#api-tr-key").value.trim(),
         },
       });
+      const saved = await saveSettingsFromUI({ silent: true });
       sfx.save();
-      toast(`审校接口连接成功：${res.reply}`);
+      toast(
+        saved
+          ? `审校接口连接成功，已自动保存云端配置：${res.reply}`
+          : `审校接口连接成功：${res.reply}`
+      );
     } catch (err) {
       toast(err.message, "err");
     } finally {
