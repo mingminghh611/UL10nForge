@@ -263,6 +263,8 @@ def test_recompiled_fontguard_v104_binaries_have_additive_scene_guard():
         if "Mono" in name:
             assert b"v2.0.50727" in raw
             assert b"System.Core" not in raw
+            assert b"TextGetterCompatPatch" in raw
+            assert b"SafeReplaceTextWithOriginalPrefix" in raw
 
 
 def test_cloud_and_local_concurrency_settings_clamping_pool_and_llama_args(tmp_path: Path, monkeypatch):
