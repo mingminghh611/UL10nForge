@@ -530,11 +530,11 @@ def create_app(
 
         if not miss_order:
             return [resolved[i] if resolved[i] is not None else items[i] for i in range(len(items))]
-        if len(miss_order) < 3:
-            for t in miss_order:
-                tr_out = _handle_xuat_text(pid, t)
-                for pos in miss_indices.get(t, ()):
-                    resolved[pos] = tr_out
+        if len(miss_order) == 1:
+            t = miss_order[0]
+            tr_out = _handle_xuat_text(pid, t)
+            for pos in miss_indices.get(t, ()):
+                resolved[pos] = tr_out
             return [resolved[i] if resolved[i] is not None else items[i] for i in range(len(items))]
 
         store = svc.project_store(pid)
@@ -619,8 +619,8 @@ def create_app(
             body = await request.json()
             if isinstance(body, dict) and isinstance(body.get("texts"), list):
                 items = [str(item) for item in body["texts"]]
-                # Try cloud micro-batching first for 3+ uncached lines (eliminates 429 burst & saves tokens)
-                if len(items) >= 3:
+                # Try cloud micro-batching for 2+ uncached lines (speaker + dialogue in 1 single RTT!)
+                if len(items) >= 2:
                     batched = await asyncio.to_thread(_handle_xuat_batch_cloud, project_id, items)
                     if batched is not None:
                         return {"translations": [_deliver_xuat_text(project_id, s) for s in batched]}
@@ -2039,7 +2039,11 @@ def create_app(
                 svc.overlay.update_hotkey(updated.overlay_hotkey)
             except Exception:
                 pass
-        if old.font_id != updated.font_id and svc.active_project_id:
+        if (
+            old.font_id != updated.font_id
+            or old.cloud_concurrency != updated.cloud_concurrency
+            or old.local_concurrency != updated.local_concurrency
+        ) and svc.active_project_id:
             proj = svc.global_store.get_project(svc.active_project_id)
             if proj and proj.hook_deployed:
                 try:

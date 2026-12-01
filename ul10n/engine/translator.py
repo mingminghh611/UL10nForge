@@ -367,9 +367,13 @@ class TranslationPipeline:
                 short_ui=short_ui,
             )
             temp = base_temp if attempt == 0 else max(0.1, base_temp * 0.5)
-            min_floor = 512 if getattr(client, "is_cloud", False) else 192
+            is_live_fast = (source == "xuat_live")
+            if getattr(client, "is_cloud", False):
+                min_floor = 256 if is_live_fast else 512
+            else:
+                min_floor = 128 if is_live_fast else 192
             cap_max = max(int(self.max_tokens), min_floor)
-            dyn_max = max(min_floor, min(cap_max, max(len(masked_src) * 3 + 128, min_floor)))
+            dyn_max = max(min_floor, min(cap_max, max(len(masked_src) * 3 + 96, min_floor)))
             res = client.chat(messages, temperature=temp, max_tokens=dyn_max)
             cleaned = clean_model_output(res.content)
             unmasked = restore_inline_markup(cleaned, outer_tags, frozen_tokens)

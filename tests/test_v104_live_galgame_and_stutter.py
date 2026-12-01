@@ -192,15 +192,22 @@ def test_galgame_english_ui_buttons_never_lock_from_language_to_en(tmp_path: Pat
 
         cfg = get_xuat_paths(game_dir)["config"].read_text(encoding="utf-8")
         assert "FromLanguage=auto" in cfg
-        # Galgame capture & anti-stutter settings
+        # Galgame capture, low-latency endpoint, anti-softlock & anti-stutter settings
+        assert "Endpoint=UL10nForgeTranslate" in cfg
+        assert "FallbackEndpoint=CustomTranslate" in cfg
+        assert "DelaySeconds=0.04" in cfg
+        assert "MaxBatchSize=12" in cfg
         assert "MaxCharactersPerTranslation=1200" in cfg
-        assert "IgnoreVirtualTextSetterCallingRules=True" in cfg
+        assert "TextGetterCompatibilityMode=True" in cfg
+        assert "DisableTextMeshProScrollInEffects=False" in cfg
+        assert "IgnoreVirtualTextSetterCallingRules=False" in cfg
         assert "EnableTextMesh=False" in cfg
         assert "CacheRegexLookups=True" in cfg
         assert "CacheRegexPatternResults=True" in cfg
         assert "CacheWhitespaceDifferences=True" in cfg
         assert "CacheParsedTranslations=True" in cfg
         assert "EnableTextureScanOnSceneLoad=False" in cfg
+        assert (game_dir / "BepInEx" / "plugins" / "XUnity.AutoTranslator" / "Translators" / "UL10nForgeTranslate.dll").is_file()
 
         # Explicit user selection of `ja` must still be honored
         r_lang = client.patch(f"/api/projects/{pid}/source-lang", json={"source_lang": "ja"})
@@ -512,4 +519,106 @@ def test_true_parallel_execution_for_cloud_20_and_local_4_batches(tmp_path: Path
         assert t_st2["status"] == "completed", f"Task failed: {t_st2}"
         assert metered_local.peak == 4, f"Expected exact local concurrency peak=4, got {metered_local.peak}"
         assert store.stats()["translated"] == 24
+
+
+def test_fast_endpoint_il2cpp_melon_cleanup_and_vn_control_tags(tmp_path: Path, monkeypatch):
+    """Verify UL10nForgeTranslate.dll across Mono/IL2CPP/Melon, VN control-tag freeze, and 2-item cloud micro-batch."""
+    import json as _json
+    from ul10n.core.hook_deployer import uninstall_hook
+    from ul10n.core.models import GameInfo
+    from ul10n.core.quality import protect_inline_markup, restore_inline_markup
+    from ul10n.engine.llm_client import ChatResult
+
+    # 1. VN dialogue control-tag protection (prevents dialogue-advancement soft-locks from corrupted tags!)
+    vn_line = "Wait a second... [wait=0.5][em1]Hero[/em1]{w=0.3} are you ready?[p]"
+    masked, outer, frozen = protect_inline_markup(vn_line)
+    for tag in ("[wait=0.5]", "[em1]", "[/em1]", "{w=0.3}", "[p]"):
+        assert tag not in masked
+        assert any(raw == tag for _tok, raw in frozen)
+    restored = restore_inline_markup(masked.replace("Wait a second...", "等一下……").replace("Hero", "勇者").replace("are you ready?", "你准备好了吗？"), outer, frozen)
+    for tag in ("[wait=0.5]", "[em1]", "[/em1]", "{w=0.3}", "[p]"):
+        assert tag in restored
+
+    # Normal spaced English bracket UI text must NOT be frozen!
+    ui_line = "[Press E to open door]"
+    masked_ui, _o2, frozen_ui = protect_inline_markup(ui_line)
+    assert masked_ui == ui_line and not frozen_ui
+
+    # 2. IL2CPP BepInEx & MelonLoader deploy + config differences + clean uninstall
+    il2_dir = tmp_path / "Il2FastGame"
+    (il2_dir / "Il2FastGame_Data" / "il2cpp_data" / "Metadata").mkdir(parents=True)
+    (il2_dir / "Il2FastGame.exe").write_bytes(b"MZ")
+    (il2_dir / "GameAssembly.dll").write_bytes(b"MZ")
+    info_il2 = GameInfo(
+        game_dir=str(il2_dir),
+        name="Il2FastGame",
+        executable=str(il2_dir / "Il2FastGame.exe"),
+        data_dir=str(il2_dir / "Il2FastGame_Data"),
+        runtime_type="il2cpp",
+        arch="x64",
+        unity_version="2022.3.61f1",
+        is_unity=True,
+    )
+    res_bep = deploy_hook(info_il2, app_root=APP_ROOT, project_id="pil2", server_port=18765, live_concurrency=10)
+    bep_ep = il2_dir / "BepInEx" / "plugins" / "XUnity.AutoTranslator" / "Translators" / "UL10nForgeTranslate.dll"
+    assert bep_ep.is_file()
+    cfg_il2 = get_xuat_paths(il2_dir, "bepinex")["config"].read_text(encoding="utf-8")
+    assert "Endpoint=UL10nForgeTranslate" in cfg_il2
+    assert "MaxConcurrency=10" in cfg_il2
+    assert "TextGetterCompatibilityMode=False" in cfg_il2  # IL2CPP does not support TextGetterCompatHooks
+    assert "IgnoreVirtualTextSetterCallingRules=True" in cfg_il2
+    assert "DisableTextMeshProScrollInEffects=False" in cfg_il2
+    uninstall_hook(il2_dir, res_bep.manifest)
+    assert not bep_ep.exists()
+
+    # 3. 2-item speaker + dialogue live POST micro-batches into ONE single cloud API call (50% latency cut!)
+    mono_dir = _make_fake_mono_game(tmp_path / "TwoLineVN", exe_name="TwoLineVN.exe")
+    app = create_app(app_root=APP_ROOT, data_dir=tmp_path / "appdata2")
+    call_count = {"n": 0}
+
+    class _BatchSpy:
+        is_cloud = True
+        model = "deepseek-chat"
+        total_tokens = 40
+
+        def chat(self, messages, temperature=0.2, max_tokens=1024):
+            call_count["n"] += 1
+            payload = _json.loads(messages[-1]["content"])
+            return ChatResult(
+                content=_json.dumps({k: f"译_{v}" for k, v in payload.items()}, ensure_ascii=False),
+                prompt_tokens=20,
+                completion_tokens=20,
+            )
+
+        def close(self):
+            pass
+
+    with TestClient(app) as client:
+        pid = client.post("/api/projects/open", json={"game_dir": str(mono_dir)}).json()["project"]["id"]
+        client.put(
+            "/api/settings",
+            json={
+                "cloud_concurrency": 10,
+                "translate_role": {
+                    "mode": "api",
+                    "base_url": "https://api.example.com/v1",
+                    "api_key": "sk-test",
+                    "model": "deepseek-chat",
+                },
+            },
+        )
+        svc = app.state.services
+        monkeypatch.setattr(svc.runtime, "create_client_for_role", lambda role, cfg, **kw: _BatchSpy())
+
+        resp = client.post(
+            f"/xuat/translate/{pid}",
+            json={"texts": ["Alice", "Good morning, let us head to the shrine!"]},
+        )
+        assert resp.status_code == 200
+        trs = resp.json()["translations"]
+        assert len(trs) == 2
+        assert trs[0] == "译_Alice"
+        assert "译_Good morning" in trs[1]
+        assert call_count["n"] == 1, f"Expected 1 micro-batched cloud call for 2 lines, got {call_count['n']}"
+
 

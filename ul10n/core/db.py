@@ -57,6 +57,8 @@ class GlobalStore:
         self.data_dir = Path(data_dir)
         self.db_path = self.data_dir / "global.db"
         self._lock = threading.RLock()
+        self._settings_cache: AppSettings | None = None
+        self._projects_cache: dict[str, GameProject] = {}
         self.conn = _connect(self.db_path)
         self._init_schema()
 
@@ -111,15 +113,20 @@ class GlobalStore:
 
     def load_settings(self) -> AppSettings:
         with self._lock:
+            if self._settings_cache is not None:
+                return AppSettings.from_dict(self._settings_cache.to_dict())
             row = self.conn.execute(
                 "SELECT value FROM settings WHERE key='app_settings'"
             ).fetchone()
-        if not row:
-            return AppSettings()
-        try:
-            return AppSettings.from_dict(json.loads(row["value"]))
-        except (ValueError, TypeError):
-            return AppSettings()
+            if not row:
+                loaded = AppSettings()
+            else:
+                try:
+                    loaded = AppSettings.from_dict(json.loads(row["value"]))
+                except (ValueError, TypeError):
+                    loaded = AppSettings()
+            self._settings_cache = loaded
+            return AppSettings.from_dict(loaded.to_dict())
 
     def save_settings(self, settings: AppSettings) -> None:
         payload = json.dumps(settings.to_dict(), ensure_ascii=False)
@@ -129,6 +136,7 @@ class GlobalStore:
                 (payload,),
             )
             self.conn.commit()
+            self._settings_cache = AppSettings.from_dict(settings.to_dict())
 
     # ── Projects ──────────────────────────────────────────────────────────
 
@@ -176,6 +184,8 @@ class GlobalStore:
         project.created_at = created_at
         project.last_opened = now
         project.source_lang = src_lang
+        with self._lock:
+            self._projects_cache[project.id] = project
         return project
 
     def set_source_lang(self, project_id: str, source_lang: str) -> None:
@@ -188,6 +198,7 @@ class GlobalStore:
                 (lang, _now(), project_id),
             )
             self.conn.commit()
+            self._projects_cache.pop(project_id, None)
 
     def list_projects(self) -> list[GameProject]:
         with self._lock:
@@ -198,10 +209,16 @@ class GlobalStore:
 
     def get_project(self, project_id: str) -> GameProject | None:
         with self._lock:
+            cached = self._projects_cache.get(project_id)
+            if cached is not None:
+                return cached
             row = self.conn.execute(
                 "SELECT * FROM projects WHERE id=?", (project_id,)
             ).fetchone()
-        return self._row_to_project(row) if row else None
+            proj = self._row_to_project(row) if row else None
+            if proj is not None:
+                self._projects_cache[project_id] = proj
+            return proj
 
     def set_hook_deployed(self, project_id: str, deployed: bool, loader: str | None = None) -> None:
         with self._lock:
@@ -216,11 +233,13 @@ class GlobalStore:
                     (int(deployed), _now(), project_id),
                 )
             self.conn.commit()
+            self._projects_cache.pop(project_id, None)
 
     def delete_project(self, project_id: str) -> None:
         with self._lock:
             self.conn.execute("DELETE FROM projects WHERE id=?", (project_id,))
             self.conn.commit()
+            self._projects_cache.pop(project_id, None)
 
     @staticmethod
     def _row_to_project(row: sqlite3.Row) -> GameProject:

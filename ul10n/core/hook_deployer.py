@@ -135,33 +135,63 @@ def _build_xuat_config(
     enable_ngui: bool | None = None,
     enable_fairygui: bool | None = None,
     enable_textmesh: bool = False,
+    live_concurrency: int = 8,
+    use_fast_endpoint: bool = True,
 ) -> str:
-    """Build AutoTranslatorConfig.ini tuned for Galgame/VN capture, stability, and zero walking stutter."""
+    """Build AutoTranslatorConfig.ini tuned for low-latency live translation, zero dialogue soft-locks & zero stutter."""
     lang = "zh" if target_lang.lower().startswith("zh") else target_lang
     from_lang = _normalize_from_lang(source_lang)
-    endpoint_line = "Endpoint=" if offline_only else "Endpoint=CustomTranslate"
-    custom_block = (
-        ""
-        if offline_only
-        else (
+    eff_live_conc = max(1, min(20, int(live_concurrency or 8)))
+    if offline_only:
+        endpoint_line = "Endpoint="
+        fallback_line = "FallbackEndpoint="
+        custom_block = ""
+    elif use_fast_endpoint:
+        endpoint_line = "Endpoint=UL10nForgeTranslate"
+        fallback_line = "FallbackEndpoint=CustomTranslate"
+        custom_block = (
+            "\n[UL10nForge]\n"
+            f"Url={endpoint_url}\n"
+            f"MaxConcurrency={eff_live_conc}\n"
+            "MaxBatchSize=12\n"
+            "DelaySeconds=0.04\n"
             "\n[Custom]\n"
             f"Url={endpoint_url}\n"
             "EnableShortDelay=True\n"
             "DisableSpamChecks=True\n"
         )
-    )
+    else:
+        endpoint_line = "Endpoint=CustomTranslate"
+        fallback_line = "FallbackEndpoint="
+        custom_block = (
+            "\n[Custom]\n"
+            f"Url={endpoint_url}\n"
+            "EnableShortDelay=True\n"
+            "DisableSpamChecks=True\n"
+        )
     # On stripped IL2CPP games, probing stripped UI modules triggers Il2CppInterop resolution errors.
     # CRITICAL PERF FIX: Keep EnableTextMesh=False by default (matching XUnity's own default), because
     # EnableTextMesh=True installs a global Harmony hook on `GameObject.SetActive(bool)` that runs
     # `GetComponentsInChildren(TextMesh)` on every object activation in the game (major walking stutter!).
+    # CRITICAL GAMEPLAY / UI SOFT-LOCK FIX:
+    # - TextGetterCompatibilityMode=True on Mono (not implemented on IL2CPP): returns original text when
+    #   game C# scripts read `.text` (`dialogueText.text == line`, `switch (button.text)`), preventing
+    #   stuck dialogue boxes and dead UI buttons!
+    # - DisableTextMeshProScrollInEffects=False (XUnity's own safe default): prevents hooking
+    #   `maxVisibleCharacters` to 99999 which crashes typewriter coroutines indexing `text[maxVisibleCharacters]`
+    #   or checking `maxVisibleCharacters == totalChars`!
+    # - IgnoreVirtualTextSetterCallingRules=False on Mono (avoids conflicting with TextGetterCompatibilityMode),
+    #   True on IL2CPP.
     extra_fw = "False" if is_il2cpp else "True"
     tm_fw = "True" if (enable_textmesh and not is_il2cpp) else "False"
     ngui_fw = "False" if is_il2cpp else ("True" if (enable_ngui is None or enable_ngui) else "False")
     fairy_fw = "False" if is_il2cpp else ("True" if (enable_fairygui is None or enable_fairygui) else "False")
+    text_getter_compat = "False" if is_il2cpp else "True"
+    ignore_virtual_setter = "True" if is_il2cpp else "False"
     return (
         "[Service]\n"
         f"{endpoint_line}\n"
-        "FallbackEndpoint=\n"
+        f"{fallback_line}\n"
         "\n"
         "[General]\n"
         f"Language={lang}\n"
@@ -196,12 +226,13 @@ def _build_xuat_config(
         "ResizeUILineSpacingScale=0.85\n"
         "ForceUIResizing=False\n"
         "HandleRichText=True\n"
-        "IgnoreVirtualTextSetterCallingRules=True\n"
+        f"TextGetterCompatibilityMode={text_getter_compat}\n"
+        f"IgnoreVirtualTextSetterCallingRules={ignore_virtual_setter}\n"
         "EnableTextAssetRedirector=False\n"
         "EnableSafeMode=True\n"
         "EnableSilentMode=True\n"
         "EnableTranslationScoping=False\n"
-        "DisableTextMeshProScrollInEffects=True\n"
+        "DisableTextMeshProScrollInEffects=False\n"
         "TemplateAllNumberAway=True\n"
         "CacheRegexLookups=True\n"
         "CacheRegexPatternResults=True\n"
@@ -235,6 +266,32 @@ def _safe_bepinex_cfg_text() -> str:
         "Enabled = true\n"
         "LogLevels = Fatal, Error, Warning, Message, Info\n"
     )
+
+
+def _resolve_fast_endpoint_dll(app_root: Path, loader: str) -> tuple[Path | None, str]:
+    """Return `(src_dll_path, dest_relative_posix_path)` for UL10nForgeTranslate.dll."""
+    src = app_root / "ul10n" / "resources" / "xuat_endpoint" / "UL10nForgeTranslate.dll"
+    if loader == "melonloader":
+        return (src if src.is_file() else None), "UserLibs/Translators/UL10nForgeTranslate.dll"
+    return (
+        (src if src.is_file() else None),
+        "BepInEx/plugins/XUnity.AutoTranslator/Translators/UL10nForgeTranslate.dll",
+    )
+
+
+def _sync_fast_endpoint_dll(
+    game_dir: Path, app_root: Path, loader: str
+) -> tuple[bool, list[str], list[str]]:
+    """Install/upgrade UL10nForgeTranslate.dll into XUnity's Translators folder."""
+    src, rel = _resolve_fast_endpoint_dll(app_root, loader)
+    if src is None or not src.is_file():
+        return False, [], []
+    dst = game_dir / rel
+    existed = dst.exists()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if (not existed) or (dst.stat().st_size != src.stat().st_size) or (dst.read_bytes() != src.read_bytes()):
+        shutil.copy2(src, dst)
+    return True, [rel], ([] if existed else [rel])
 
 
 def _resolve_fontguard_dll(app_root: Path, loader: str, runtime_type: str) -> tuple[Path | None, str]:
@@ -467,6 +524,7 @@ def deploy_hook(
     target_lang: str = "zh-CN",
     source_lang: str = "auto",
     font_id: str = DEFAULT_FONT_ID,
+    live_concurrency: int = 8,
 ) -> DeployResult:
     """Deploy BepInEx/MelonLoader + XUAT + Chinese Font fallback into a Unity game directory."""
     game_dir = Path(game_info.game_dir).resolve()
@@ -571,6 +629,10 @@ def deploy_hook(
             written_files.append(rel_bep)
             created_files.append(rel_bep)
 
+    has_fast_ep, w_ep, c_ep = _sync_fast_endpoint_dll(game_dir, app_root, chosen_loader)
+    written_files.extend(w_ep)
+    created_files.extend(c_ep)
+
     endpoint_url = f"http://127.0.0.1:{int(server_port)}/xuat/translate/{project_id}"
     cfg_text = _build_xuat_config(
         endpoint_url=endpoint_url,
@@ -581,6 +643,8 @@ def deploy_hook(
         is_il2cpp=(runtime_type == "il2cpp"),
         enable_ngui=font_profile.has_ngui,
         enable_fairygui=font_profile.has_fairygui,
+        live_concurrency=live_concurrency,
+        use_fast_endpoint=has_fast_ep,
     )
     cfg_existed = paths["config"].exists()
     paths["config"].write_text(cfg_text, encoding="utf-8", newline="\n")
@@ -626,6 +690,7 @@ def refresh_hook_config(
     source_lang: str = "auto",
     preexisting_loader: bool = False,
     font_id: str = DEFAULT_FONT_ID,
+    live_concurrency: int = 8,
 ) -> None:
     """Fast (<2ms) self-healing config refresh called before launching an already-deployed game.
 
@@ -677,6 +742,7 @@ def refresh_hook_config(
         else:
             bep_cfg.write_text(_safe_bepinex_cfg_text(), encoding="utf-8", newline="\n")
 
+    has_fast_ep, _w_ep, _c_ep = _sync_fast_endpoint_dll(game_dir, app_root, chosen_loader)
     endpoint_url = f"http://127.0.0.1:{int(server_port)}/xuat/translate/{project_id}"
     cfg_text = _build_xuat_config(
         endpoint_url=endpoint_url,
@@ -687,6 +753,8 @@ def refresh_hook_config(
         is_il2cpp=(runtime_type == "il2cpp"),
         enable_ngui=font_profile.has_ngui,
         enable_fairygui=font_profile.has_fairygui,
+        live_concurrency=live_concurrency,
+        use_fast_endpoint=has_fast_ep,
     )
     paths["config"].write_text(cfg_text, encoding="utf-8", newline="\n")
 
@@ -740,11 +808,13 @@ def uninstall_hook(game_dir: str | Path, manifest: dict[str, Any] | None) -> int
         except OSError:
             pass
 
-    # Always remove UL10nForge.FontGuard artifacts even if added later via refresh_hook_config
+    # Always remove UL10nForge.FontGuard & UL10nForgeTranslate artifacts even if added later via refresh_hook_config
     for fg_cleanup in (
         root / "BepInEx" / "plugins" / "UL10nForge.FontGuard",
+        root / "BepInEx" / "plugins" / "XUnity.AutoTranslator" / "Translators" / "UL10nForgeTranslate.dll",
         root / "BepInEx" / "config" / "ul10n_fontguard.ini",
         root / "Mods" / "UL10nForge.FontGuard.Melon.dll",
+        root / "UserLibs" / "Translators" / "UL10nForgeTranslate.dll",
         root / "AutoTranslator" / "ul10n_fontguard.ini",
         paths["font_dir"] / "ul10n_legacy_sdf.dat",
         paths["font_dir"] / ".ul10n_font_stamp",

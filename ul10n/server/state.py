@@ -790,6 +790,7 @@ class AppServices:
         info = detect_game(project.game_dir)
         cfg = self.settings()
         eff_src_lang = self.resolve_effective_source_lang(project)
+        live_conc = cfg.cloud_concurrency if cfg.translate_role.mode == "api" else cfg.local_concurrency
         result = deploy_hook(
             info,
             app_root=self.app_root,
@@ -799,6 +800,7 @@ class AppServices:
             target_lang=cfg.target_lang,
             source_lang=eff_src_lang,
             font_id=cfg.font_id,
+            live_concurrency=live_conc,
         )
         store = self.project_store(project_id)
         store.set_kv("hook_manifest", result.manifest)
@@ -821,6 +823,7 @@ class AppServices:
         cfg = self.settings()
         manifest = self.project_store(project_id).get_kv("hook_manifest") or {}
         eff_src_lang = self.resolve_effective_source_lang(project)
+        live_conc = cfg.cloud_concurrency if cfg.translate_role.mode == "api" else cfg.local_concurrency
         refresh_hook_config(
             info,
             app_root=self.app_root,
@@ -831,6 +834,7 @@ class AppServices:
             source_lang=eff_src_lang,
             preexisting_loader=bool(manifest.get("preexisting_loader", False)),
             font_id=cfg.font_id,
+            live_concurrency=live_conc,
         )
 
     def uninstall_project_hook(self, project_id: str) -> dict[str, Any]:

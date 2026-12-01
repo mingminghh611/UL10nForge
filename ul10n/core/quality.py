@@ -47,9 +47,15 @@ _HAS_CJK_JP_KR_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]")
 _LATIN_WORD_RE = re.compile(r"[A-Za-z]{2,}")
 _ZH_NUM_RE = re.compile(r"[零一二两三四五六七八九十百千万亿]")
 
-# Placeholders & markup tags that MUST survive translation intact (XUAT {{A}} templates first!)
+# Placeholders, VN dialogue control commands & markup tags that MUST survive translation intact
+# Protects: XUAT {{A}}, C# {0}/{0:N0}, Fungus {w=0.5}/{wi}/{wc}/{s=20}, printf %s, ${var},
+# and Dialogue-System / Yarn / Naninovel short control tags ([p], [w], [wait=0.5], [em1], [/em1], [var=HP])
+# while leaving normal spaced English UI bracket text like `[Press E to open]` translatable!
 _PLACEHOLDER_RE = re.compile(
-    r"(\{\{[0-9A-Za-z_]+\}\}|\{[0-9A-Za-z_.:,-]+\}|%[0-9$.+-]*[sdifuxX%]|\$\{[A-Za-z0-9_.]+\})"
+    r"(\{\{[0-9A-Za-z_]+\}\}|\{[0-9A-Za-z_.:,=+-]+\}|%[0-9$.+-]*[sdifuxX%]|\$\{[A-Za-z0-9_.]+\})"
+)
+_VN_CONTROL_TAG_RE = re.compile(
+    r"\[/?[A-Za-z][A-Za-z0-9_.:-]{0,16}(?:=[^\]\s]{1,28})?\]|\{[A-Za-z][A-Za-z0-9_]*=[^\}\s]{1,24}\}"
 )
 _RICHTEXT_TAG_RE = re.compile(
     r"</?[A-Za-z][A-Za-z0-9_-]*(?:=[^<>]*|\s+[A-Za-z_][A-Za-z0-9_-]*=[^<>]*)?/?>"
@@ -381,6 +387,9 @@ def protect_inline_markup(text: str) -> tuple[str, list[tuple[str, str]], list[t
         return tok
 
     masked = _RICHTEXT_TAG_RE.sub(_freeze, core)
+    # Also freeze VN/dialogue-engine control tags ([p], [wait=0.5], [em1], {w=0.5}, {s=20}) so LLMs
+    # never translate or drop dialogue-advancement / pause commands!
+    masked = _VN_CONTROL_TAG_RE.sub(_freeze, masked)
     return masked, outer_tags, frozen_tokens
 
 

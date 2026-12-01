@@ -811,7 +811,7 @@ def test_v2_4_compatibility_skip_reviewed_glossary_and_memory_crud(tmp_path: Pat
     )
     dep = deploy_hook(il2_info, app_root=APP_ROOT, project_id="p_safe", server_port=18765)
     xuat_cfg = Path(dep.config_path).read_text(encoding="utf-8")
-    assert "DisableTextMeshProScrollInEffects=True" in xuat_cfg
+    assert "DisableTextMeshProScrollInEffects=False" in xuat_cfg
     assert "EnableTranslationScoping=False" in xuat_cfg
     assert "EnableTextureTranslation=False" in xuat_cfg
     assert "CacheMetadataForAllFiles=False" in xuat_cfg
