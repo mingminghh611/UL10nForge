@@ -14,6 +14,7 @@ namespace UL10nForge.FontGuard
         public string FontTtf = "";
         public string OsFont = "Microsoft YaHei";
         public string LegacySdf = "";
+        public string FallbackBundle = "";
         public bool EnableDynamicTmp = true;
         public bool EnableLegacySdf = true;
         public bool EnableUiToolkit = true;
@@ -44,6 +45,7 @@ namespace UL10nForge.FontGuard
                     else if (k.Equals("FontTtf", StringComparison.OrdinalIgnoreCase)) cfg.FontTtf = v;
                     else if (k.Equals("OsFont", StringComparison.OrdinalIgnoreCase) && v.Length > 0) cfg.OsFont = v;
                     else if (k.Equals("LegacySdf", StringComparison.OrdinalIgnoreCase)) cfg.LegacySdf = v;
+                    else if (k.Equals("FallbackBundle", StringComparison.OrdinalIgnoreCase)) cfg.FallbackBundle = v;
                     else if (k.Equals("EnableDynamicTmp", StringComparison.OrdinalIgnoreCase)) cfg.EnableDynamicTmp = !v.Equals("False", StringComparison.OrdinalIgnoreCase);
                     else if (k.Equals("EnableLegacySdf", StringComparison.OrdinalIgnoreCase)) cfg.EnableLegacySdf = !v.Equals("False", StringComparison.OrdinalIgnoreCase);
                     else if (k.Equals("EnableUiToolkit", StringComparison.OrdinalIgnoreCase)) cfg.EnableUiToolkit = !v.Equals("False", StringComparison.OrdinalIgnoreCase);
@@ -70,10 +72,19 @@ namespace UL10nForge.FontGuard
         private static readonly Dictionary<string, Type> TypeCache = new Dictionary<string, Type>(StringComparer.Ordinal);
         private static readonly Dictionary<int, object> OsFontCache = new Dictionary<int, object>();
         private static readonly List<object> ManagedTmpFallbacks = new List<object>();
+        private static readonly Dictionary<int, bool> PatchedFontIds = new Dictionary<int, bool>();
+        private static readonly Dictionary<int, bool> HealedShaderIds = new Dictionary<int, bool>();
+        private static readonly uint[] CjkProbeCodepoints = new uint[] { 0x7684u, 0x4E2Du, 0x6587u, 0x662Fu }; // 的 中 文 是
+
         private static object _managedUiToolkitFont;
-        private static bool _dynamicAttempted;
-        private static bool _legacySdfAttempted;
-        private static bool _uiToolkitAttempted;
+        private static int _dynamicAttempts;
+        private static bool _dynamicSucceeded;
+        private static int _bundleAttempts;
+        private static bool _bundleSucceeded;
+        private static int _sdfPackAttempts;
+        private static bool _sdfPackSucceeded;
+        private static int _uiToolkitAttempts;
+        private static bool _uiToolkitSucceeded;
         private static bool _loggedTmpSummary;
         private static FontGuardConfig _config;
         private static Action<string> _logInfo;
@@ -82,6 +93,22 @@ namespace UL10nForge.FontGuard
         private static bool _unityOpEqualityChecked;
         private static MethodInfo _il2CppTypeFrom;
         private static bool _il2CppTypeChecked;
+        private static MethodInfo _getInstanceIdMi;
+        private static bool _getInstanceIdChecked;
+
+        public static bool IsTmpHealthy { get; private set; }
+
+        public static void DisableUnityBehaviour(object behaviour)
+        {
+            if (behaviour == null) return;
+            try
+            {
+                SetPropOrField(behaviour, behaviour.GetType(), "enabled", false);
+            }
+            catch
+            {
+            }
+        }
 
         public static void Initialize(FontGuardConfig config, Action<string> logInfo, Action<string> logWarn)
         {
@@ -94,19 +121,29 @@ namespace UL10nForge.FontGuard
         {
             if (_config == null) return;
             try { GuardTextMeshPro(forceRefreshMeshes); }
-            catch (Exception ex) { SafeWarn("TMP guard skipped: " + ex.Message); }
+            catch (Exception ex) { SafeWarn("TMP guard pass error: " + UnwrapEx(ex)); }
 
             if (_config.EnableUiToolkit)
             {
                 try { GuardUiToolkit(); }
-                catch (Exception ex) { SafeWarn("UI Toolkit guard skipped: " + ex.Message); }
+                catch (Exception ex) { SafeWarn("UI Toolkit guard error: " + UnwrapEx(ex)); }
             }
 
             if (_config.EnableLegacyTextFix)
             {
                 try { GuardLegacyTextComponents(); }
-                catch (Exception ex) { SafeWarn("Legacy text guard skipped: " + ex.Message); }
+                catch (Exception ex) { SafeWarn("Legacy text guard error: " + UnwrapEx(ex)); }
             }
+        }
+
+        private static string UnwrapEx(Exception ex)
+        {
+            if (ex == null) return "";
+            while (ex is TargetInvocationException && ex.InnerException != null)
+            {
+                ex = ex.InnerException;
+            }
+            return ex.GetType().Name + ": " + ex.Message;
         }
 
         private static void SafeInfo(string msg)
@@ -175,6 +212,31 @@ namespace UL10nForge.FontGuard
             return false;
         }
 
+        private static int GetUnityInstanceId(object obj)
+        {
+            if (IsUnityNull(obj)) return 0;
+            try
+            {
+                Type uObj = FindType("UnityEngine.Object");
+                if (uObj != null && uObj.IsInstanceOfType(obj))
+                {
+                    if (!_getInstanceIdChecked)
+                    {
+                        _getInstanceIdChecked = true;
+                        _getInstanceIdMi = uObj.GetMethod("GetInstanceID", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                    }
+                    if (_getInstanceIdMi != null)
+                    {
+                        return Convert.ToInt32(_getInstanceIdMi.Invoke(obj, null));
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return obj.GetHashCode();
+        }
+
         private static void DontDestroy(object obj)
         {
             if (IsUnityNull(obj)) return;
@@ -229,6 +291,27 @@ namespace UL10nForge.FontGuard
             {
                 ConstructorInfo ctor = expectedParamType.GetConstructor(new Type[] { managedArray.GetType() });
                 if (ctor != null) return ctor.Invoke(new object[] { managedArray });
+            }
+            catch
+            {
+            }
+            try
+            {
+                ConstructorInfo lenCtor = expectedParamType.GetConstructor(new Type[] { typeof(long) })
+                    ?? expectedParamType.GetConstructor(new Type[] { typeof(int) });
+                MethodInfo setItem = expectedParamType.GetMethod("set_Item", BindingFlags.Public | BindingFlags.Instance);
+                if (lenCtor != null && setItem != null)
+                {
+                    ParameterInfo lp = lenCtor.GetParameters()[0];
+                    object il2Arr = lenCtor.Invoke(new object[] { lp.ParameterType == typeof(long) ? (object)(long)managedArray.Length : (object)managedArray.Length });
+                    ParameterInfo idxP = setItem.GetParameters()[0];
+                    for (int i = 0; i < managedArray.Length; i++)
+                    {
+                        object idxObj = idxP.ParameterType == typeof(long) ? (object)(long)i : (object)i;
+                        setItem.Invoke(il2Arr, new object[] { idxObj, managedArray.GetValue(i) });
+                    }
+                    return il2Arr;
+                }
             }
             catch
             {
@@ -295,6 +378,29 @@ namespace UL10nForge.FontGuard
             return false;
         }
 
+        private static Type GetMemberValueType(Type type, string name, bool isStatic)
+        {
+            if (type == null) return null;
+            BindingFlags flags = (isStatic ? BindingFlags.Static : BindingFlags.Instance) | BindingFlags.Public | BindingFlags.NonPublic;
+            try
+            {
+                PropertyInfo p = type.GetProperty(name, flags);
+                if (p != null && p.GetIndexParameters().Length == 0) return p.PropertyType;
+            }
+            catch
+            {
+            }
+            try
+            {
+                FieldInfo f = type.GetField(name, flags);
+                if (f != null) return f.FieldType;
+            }
+            catch
+            {
+            }
+            return null;
+        }
+
         private static object CoerceValue(object value, Type targetType)
         {
             if (value == null) return null;
@@ -305,7 +411,12 @@ namespace UL10nForge.FontGuard
             }
             if (targetType == typeof(float)) return Convert.ToSingle(value);
             if (targetType == typeof(int)) return Convert.ToInt32(value);
+            if (targetType == typeof(uint)) return Convert.ToUInt32(value);
             if (targetType == typeof(bool)) return Convert.ToBoolean(value);
+            if (value is Array)
+            {
+                return ConvertArrayArg((Array)value, targetType);
+            }
             return value;
         }
 
@@ -349,12 +460,14 @@ namespace UL10nForge.FontGuard
         private static bool ListContainsUnityObj(object listObj, object target)
         {
             if (listObj == null || IsUnityNull(target)) return false;
+            int targetId = GetUnityInstanceId(target);
             List<object> snap = SnapshotList(listObj);
             for (int i = 0; i < snap.Count; i++)
             {
                 object cur = snap[i];
-                if (cur == null) continue;
+                if (IsUnityNull(cur)) continue;
                 if (object.ReferenceEquals(cur, target) || cur.Equals(target)) return true;
+                if (targetId != 0 && GetUnityInstanceId(cur) == targetId) return true;
             }
             return false;
         }
@@ -467,7 +580,97 @@ namespace UL10nForge.FontGuard
             return '\0';
         }
 
-        // ── TextMeshPro Guard (Shader Healing + Dynamic TTF/OS + Legacy 1.x SDF) ──
+        // ── Real CJK Glyph Verification (Never fooled by Latin/Icon fallbacks!) ──
+
+        private static bool HasCjkGlyphs(object fontAsset)
+        {
+            if (IsUnityNull(fontAsset)) return false;
+            Type t = fontAsset.GetType();
+            int hits = 0;
+
+            object clt = GetPropOrField(fontAsset, t, "characterLookupTable") ?? GetPropOrField(fontAsset, t, "m_CharacterLookupDictionary");
+            if (clt != null)
+            {
+                MethodInfo containsKey = clt.GetType().GetMethod("ContainsKey", BindingFlags.Public | BindingFlags.Instance);
+                if (containsKey != null)
+                {
+                    Type kt = containsKey.GetParameters()[0].ParameterType;
+                    for (int i = 0; i < CjkProbeCodepoints.Length; i++)
+                    {
+                        try
+                        {
+                            object k = kt == typeof(uint) ? (object)CjkProbeCodepoints[i] : (object)(int)CjkProbeCodepoints[i];
+                            if ((bool)containsKey.Invoke(clt, new object[] { k })) hits++;
+                        }
+                        catch
+                        {
+                        }
+                    }
+                    if (hits >= 2) return true;
+                }
+            }
+
+            object cd = GetPropOrField(fontAsset, t, "characterDictionary") ?? GetPropOrField(fontAsset, t, "m_characterDictionary");
+            if (cd != null)
+            {
+                MethodInfo containsKey = cd.GetType().GetMethod("ContainsKey", BindingFlags.Public | BindingFlags.Instance);
+                if (containsKey != null)
+                {
+                    Type kt = containsKey.GetParameters()[0].ParameterType;
+                    hits = 0;
+                    for (int i = 0; i < CjkProbeCodepoints.Length; i++)
+                    {
+                        try
+                        {
+                            object k = kt == typeof(uint) ? (object)CjkProbeCodepoints[i] : (object)(int)CjkProbeCodepoints[i];
+                            if ((bool)containsKey.Invoke(cd, new object[] { k })) hits++;
+                        }
+                        catch
+                        {
+                        }
+                    }
+                    if (hits >= 2) return true;
+                }
+            }
+
+            try
+            {
+                MethodInfo[] ms = t.GetMethods(BindingFlags.Public | BindingFlags.Instance);
+                for (int mIdx = 0; mIdx < ms.Length; mIdx++)
+                {
+                    MethodInfo m = ms[mIdx];
+                    if (m.Name != "HasCharacter") continue;
+                    ParameterInfo[] ps = m.GetParameters();
+                    if (ps.Length == 3 && ps[0].ParameterType == typeof(char) && ps[1].ParameterType == typeof(bool) && ps[2].ParameterType == typeof(bool))
+                    {
+                        hits = 0;
+                        for (int i = 0; i < CjkProbeCodepoints.Length; i++)
+                        {
+                            if ((bool)m.Invoke(fontAsset, new object[] { (char)CjkProbeCodepoints[i], false, false })) hits++;
+                        }
+                        if (hits >= 2) return true;
+                        break;
+                    }
+                    if (ps.Length == 1 && ps[0].ParameterType == typeof(char))
+                    {
+                        hits = 0;
+                        for (int i = 0; i < CjkProbeCodepoints.Length; i++)
+                        {
+                            if ((bool)m.Invoke(fontAsset, new object[] { (char)CjkProbeCodepoints[i] })) hits++;
+                        }
+                        if (hits >= 2) return true;
+                        break;
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            return false;
+        }
+
+        // ── TextMeshPro 4-Layer Unbreakable Fallback Guard ──────────────────
 
         private static void GuardTextMeshPro(bool forceRefreshMeshes)
         {
@@ -479,9 +682,9 @@ namespace UL10nForge.FontGuard
             object liveShader = FindLiveTmpShader(tmpSettingsType, tmpFontType);
             object fallbackList = GetOrInitTmpSettingsFallbackList(tmpSettingsType);
 
-            // Stage A: Heal shaders on any already-loaded fallback fonts and count valid static glyphs
-            int bestExistingGlyphCount = 0;
-            bool hasDynamicFallback = false;
+            // Layer 1: Heal shaders & verify whether an existing fallback ALREADY genuinely provides CJK glyphs
+            int bestExistingCjkGlyphCount = 0;
+            bool hasExistingCjkFallback = false;
             if (fallbackList != null)
             {
                 List<object> existing = SnapshotList(fallbackList);
@@ -489,127 +692,173 @@ namespace UL10nForge.FontGuard
                 {
                     object f = existing[i];
                     if (IsUnityNull(f)) continue;
-                    HealTmpMaterialShader(f, liveShader);
-                    // Ensure legacy TMP 1.0–1.3 fontAssetType is marked SDF (1) when glyphs are loaded
+                    HealTmpMaterialShader(f, liveShader, false);
                     object fat = GetPropOrField(f, f.GetType(), "fontAssetType");
                     if (fat != null)
                     {
                         try { if (Convert.ToInt32(fat) == 0 && GetTmpGlyphCount(f) > 0) SetPropOrField(f, f.GetType(), "fontAssetType", 1); } catch { }
                     }
-                    if (IsDynamicTmpFont(f)) hasDynamicFallback = true;
-                    int gc = GetTmpGlyphCount(f);
-                    if (gc > bestExistingGlyphCount) bestExistingGlyphCount = gc;
+                    if (HasCjkGlyphs(f))
+                    {
+                        hasExistingCjkFallback = true;
+                        int gc = GetTmpGlyphCount(f);
+                        if (gc > bestExistingCjkGlyphCount) bestExistingCjkGlyphCount = gc;
+                    }
                 }
             }
 
             bool addedAny = false;
 
-            // Stage B: Dynamic multi-atlas TTF + OS fallback (TMP 1.4+ / 2.x / 3.x / Unity 6000)
-            if (_config.EnableDynamicTmp && !_dynamicAttempted && HasCreateFontAsset(tmpFontType))
+            // Layer 2: Dynamic multi-atlas TTF + OS CJK fallback (100% Unicode coverage, bounded retries!)
+            if (_config.EnableDynamicTmp && !_dynamicSucceeded && _dynamicAttempts < 5 && HasCreateFontAsset(tmpFontType))
             {
-                _dynamicAttempted = true;
-                string ttfPath = _config.ResolvePath(_config.FontTtf);
-                if (!string.IsNullOrEmpty(ttfPath) && File.Exists(ttfPath))
+                if (!IsUnityNull(liveShader) || fallbackList != null || _dynamicAttempts >= 2)
                 {
-                    object dynChosen = CreateDynamicTmpFromFile(tmpFontType, fontType, ttfPath, liveShader);
-                    if (!IsUnityNull(dynChosen))
+                    _dynamicAttempts++;
+                    string ttfPath = _config.ResolvePath(_config.FontTtf);
+                    if (!string.IsNullOrEmpty(ttfPath) && File.Exists(ttfPath))
                     {
-                        ManagedTmpFallbacks.Add(dynChosen);
-                        hasDynamicFallback = true;
-                        SafeInfo("Dynamic TTF TMP fallback ready: " + Path.GetFileName(ttfPath));
+                        object dynChosen = CreateDynamicTmpFromFile(tmpFontType, fontType, ttfPath, liveShader);
+                        if (!IsUnityNull(dynChosen))
+                        {
+                            ManagedTmpFallbacks.Add(dynChosen);
+                            _dynamicSucceeded = true;
+                            SafeInfo("Layer 2a Dynamic TTF TMP fallback ready: " + Path.GetFileName(ttfPath));
+                        }
                     }
-                }
 
-                // Secondary OS CJK dynamic fallback catches any missing glyph/symbol not in chosen TTF
-                object dynOs = CreateDynamicTmpOsFallback(tmpFontType, fontType, liveShader);
-                if (!IsUnityNull(dynOs))
-                {
-                    ManagedTmpFallbacks.Add(dynOs);
-                    hasDynamicFallback = true;
-                    SafeInfo("Dynamic OS CJK TMP fallback ready.");
-                }
-            }
-
-            // Stage C: Legacy TMP 1.0–1.3 runtime SDF loader (Unity 5.x / 2017 / 2018 / 2019 TMP 1.3)
-            if (_config.EnableLegacySdf && !_legacySdfAttempted && !hasDynamicFallback && bestExistingGlyphCount < 100)
-            {
-                _legacySdfAttempted = true;
-                string sdfPath = _config.ResolvePath(_config.LegacySdf);
-                if (!string.IsNullOrEmpty(sdfPath) && File.Exists(sdfPath))
-                {
-                    object legacyFont = CreateLegacyTmpFromSdfPack(tmpFontType, sdfPath, liveShader);
-                    if (!IsUnityNull(legacyFont))
+                    object dynOs = CreateDynamicTmpOsFallback(tmpFontType, fontType, liveShader);
+                    if (!IsUnityNull(dynOs))
                     {
-                        ManagedTmpFallbacks.Add(legacyFont);
-                        SafeInfo("Legacy TMP 1.x SDF fallback constructed in-memory (" + GetTmpGlyphCount(legacyFont) + " glyphs).");
+                        ManagedTmpFallbacks.Add(dynOs);
+                        _dynamicSucceeded = true;
+                        SafeInfo("Layer 2b Dynamic OS CJK TMP fallback ready.");
                     }
                 }
             }
 
-            // Stage D: Ensure all managed fallbacks stay registered in TMP_Settings (or per-font fallback tables)
+            // Layer 3: Direct AssetBundle.LoadFromFile fallback if XUnity & Layer 2 didn't yield a CJK fallback
+            bool haveAnyCjk = hasExistingCjkFallback || ManagedTmpFallbacks.Count > 0;
+            if (!haveAnyCjk && !_bundleSucceeded && _bundleAttempts < 4 && !string.IsNullOrEmpty(_config.FallbackBundle))
+            {
+                if (!IsUnityNull(liveShader) || fallbackList != null || _bundleAttempts >= 2)
+                {
+                    _bundleAttempts++;
+                    string bPath = _config.ResolvePath(_config.FallbackBundle);
+                    if (!string.IsNullOrEmpty(bPath) && File.Exists(bPath))
+                    {
+                        object bFont = LoadTmpFontFromAssetBundle(tmpFontType, bPath, liveShader);
+                        if (!IsUnityNull(bFont))
+                        {
+                            ManagedTmpFallbacks.Add(bFont);
+                            _bundleSucceeded = true;
+                            haveAnyCjk = true;
+                            SafeInfo("Layer 3 Direct AssetBundle TMP fallback ready: " + Path.GetFileName(bPath) + " (" + GetTmpGlyphCount(bFont) + " glyphs)");
+                        }
+                    }
+                }
+            }
+
+            // Layer 4: Engine-version-agnostic in-memory SDF pack builder (supports BOTH Legacy TMP 1.x AND Modern TMP 1.1.0!)
+            if (_config.EnableLegacySdf && !haveAnyCjk && !_sdfPackSucceeded && _sdfPackAttempts < 4)
+            {
+                if (!IsUnityNull(liveShader) || _sdfPackAttempts >= 2)
+                {
+                    _sdfPackAttempts++;
+                    string sdfPath = _config.ResolvePath(_config.LegacySdf);
+                    if (!string.IsNullOrEmpty(sdfPath) && File.Exists(sdfPath))
+                    {
+                        object memFont = CreateTmpFromSdfPack(tmpFontType, sdfPath, liveShader);
+                        if (!IsUnityNull(memFont))
+                        {
+                            ManagedTmpFallbacks.Add(memFont);
+                            _sdfPackSucceeded = true;
+                            haveAnyCjk = true;
+                            SafeInfo("Layer 4 In-Memory SDF TMP fallback ready (" + GetTmpGlyphCount(memFont) + " glyphs).");
+                        }
+                    }
+                }
+            }
+
+            // Stage D: Register ALL managed CJK fallbacks into BOTH TMP_Settings.fallbackFontAssets AND every loaded TMP_FontAsset!
             if (ManagedTmpFallbacks.Count > 0)
             {
+                bool preferFront = bestExistingCjkGlyphCount < 1000;
                 if (fallbackList != null)
                 {
-                    // If no large pre-baked static SDF bundle is present (e.g. Unity 6000.0 OS fallback),
-                    // put our chosen dynamic TTF at index 0 so the user's chosen typeface takes priority!
-                    bool preferFront = bestExistingGlyphCount < 1000;
                     for (int i = 0; i < ManagedTmpFallbacks.Count; i++)
                     {
                         object mf = ManagedTmpFallbacks[i];
                         if (IsUnityNull(mf)) continue;
-                        HealTmpMaterialShader(mf, liveShader);
+                        HealTmpMaterialShader(mf, liveShader, false);
                         bool inserted = (preferFront && i == 0)
                             ? ListInsertItem(fallbackList, 0, mf)
                             : ListAddItem(fallbackList, mf);
                         if (inserted) addedAny = true;
                     }
                 }
-                else
+
+                List<object> allFonts = FindAllLoadedObjects(tmpFontType);
+                for (int i = 0; i < allFonts.Count; i++)
                 {
-                    // Game has no TMP_Settings.asset in Resources — attach fallbacks directly to loaded TMP_FontAssets
-                    List<object> allFonts = FindAllLoadedObjects(tmpFontType);
-                    for (int i = 0; i < allFonts.Count; i++)
+                    object gameFont = allFonts[i];
+                    if (IsUnityNull(gameFont) || IsManagedTmpFont(gameFont)) continue;
+                    int fid = GetUnityInstanceId(gameFont);
+                    if (fid != 0 && PatchedFontIds.ContainsKey(fid)) continue;
+
+                    object perList = GetOrInitPerFontFallbackList(gameFont);
+                    if (perList != null)
                     {
-                        object gameFont = allFonts[i];
-                        if (IsUnityNull(gameFont) || IsManagedTmpFont(gameFont)) continue;
-                        object perList = GetOrInitPerFontFallbackList(gameFont);
-                        if (perList == null) continue;
+                        bool anyHere = false;
                         for (int j = 0; j < ManagedTmpFallbacks.Count; j++)
                         {
-                            if (ListAddItem(perList, ManagedTmpFallbacks[j])) addedAny = true;
+                            object mf = ManagedTmpFallbacks[j];
+                            if (IsUnityNull(mf)) continue;
+                            if (ListAddItem(perList, mf))
+                            {
+                                addedAny = true;
+                                anyHere = true;
+                            }
+                        }
+                        if (fid != 0 && (anyHere || ListContainsUnityObj(perList, ManagedTmpFallbacks[0])))
+                        {
+                            PatchedFontIds[fid] = true;
                         }
                     }
                 }
             }
 
-            if (addedAny || forceRefreshMeshes)
+            IsTmpHealthy = hasExistingCjkFallback || ManagedTmpFallbacks.Count > 0;
+
+            if (addedAny || (forceRefreshMeshes && IsTmpHealthy))
             {
                 RefreshActiveTmpTexts();
             }
 
-            if (!_loggedTmpSummary)
+            if (IsTmpHealthy && !_loggedTmpSummary)
             {
                 _loggedTmpSummary = true;
                 int finalCount = fallbackList != null ? SnapshotList(fallbackList).Count : ManagedTmpFallbacks.Count;
-                int finalBest = bestExistingGlyphCount;
-                for (int i = 0; i < ManagedTmpFallbacks.Count; i++)
-                {
-                    int gc = GetTmpGlyphCount(ManagedTmpFallbacks[i]);
-                    if (gc > finalBest) finalBest = gc;
-                }
-                SafeInfo("TMP guard summary: fallbacks=" + finalCount + ", bestStaticGlyphs=" + finalBest + ", dynamic=" + hasDynamicFallback);
+                SafeInfo(
+                    "TMP guard active: globalFallbacks=" + finalCount
+                    + ", managedFallbacks=" + ManagedTmpFallbacks.Count
+                    + ", patchedGameFonts=" + PatchedFontIds.Count
+                    + ", existingCjk=" + hasExistingCjkFallback
+                    + ", dynamic=" + _dynamicSucceeded
+                    + ", directBundle=" + _bundleSucceeded
+                    + ", inMemorySdf=" + _sdfPackSucceeded
+                );
             }
         }
 
         private static bool IsManagedTmpFont(object fontAsset)
         {
+            int fid = GetUnityInstanceId(fontAsset);
             for (int i = 0; i < ManagedTmpFallbacks.Count; i++)
             {
-                if (object.ReferenceEquals(ManagedTmpFallbacks[i], fontAsset) || ManagedTmpFallbacks[i].Equals(fontAsset))
-                {
-                    return true;
-                }
+                object mf = ManagedTmpFallbacks[i];
+                if (object.ReferenceEquals(mf, fontAsset) || mf.Equals(fontAsset)) return true;
+                if (fid != 0 && GetUnityInstanceId(mf) == fid) return true;
             }
             return false;
         }
@@ -621,14 +870,19 @@ namespace UL10nForge.FontGuard
             {
                 object inst = GetPropOrField(null, tmpSettingsType, "instance");
                 if (IsUnityNull(inst)) return null;
-                object list = GetPropOrField(null, tmpSettingsType, "fallbackFontAssets");
+                object list = GetPropOrField(null, tmpSettingsType, "fallbackFontAssets")
+                    ?? GetPropOrField(inst, tmpSettingsType, "m_fallbackFontAssets");
                 if (list != null) return list;
-                FieldInfo field = tmpSettingsType.GetField("m_fallbackFontAssets", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                if (field != null)
+
+                Type listType = GetMemberValueType(tmpSettingsType, "m_fallbackFontAssets", false)
+                    ?? GetMemberValueType(tmpSettingsType, "fallbackFontAssets", true);
+                if (listType != null)
                 {
-                    object created = Activator.CreateInstance(field.FieldType);
-                    field.SetValue(inst, created);
-                    return created;
+                    object created = Activator.CreateInstance(listType);
+                    if (SetPropOrField(inst, tmpSettingsType, "m_fallbackFontAssets", created))
+                    {
+                        return created;
+                    }
                 }
             }
             catch
@@ -641,23 +895,24 @@ namespace UL10nForge.FontGuard
         {
             if (IsUnityNull(fontAsset)) return null;
             Type t = fontAsset.GetType();
-            string[] propNames = new string[] { "fallbackFontAssetTable", "fallbackFontAssets" };
-            for (int i = 0; i < propNames.Length; i++)
+            string[] names = new string[] { "fallbackFontAssetTable", "m_FallbackFontAssetTable", "fallbackFontAssets" };
+            for (int i = 0; i < names.Length; i++)
             {
-                object list = GetPropOrField(fontAsset, t, propNames[i]);
+                object list = GetPropOrField(fontAsset, t, names[i]);
                 if (list != null) return list;
             }
-            string[] fieldNames = new string[] { "m_FallbackFontAssetTable", "fallbackFontAssets" };
-            for (int i = 0; i < fieldNames.Length; i++)
+            for (int i = 0; i < names.Length; i++)
             {
                 try
                 {
-                    FieldInfo f = t.GetField(fieldNames[i], BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-                    if (f != null)
+                    Type listType = GetMemberValueType(t, names[i], false);
+                    if (listType != null)
                     {
-                        object created = Activator.CreateInstance(f.FieldType);
-                        f.SetValue(fontAsset, created);
-                        return created;
+                        object created = Activator.CreateInstance(listType);
+                        if (SetPropOrField(fontAsset, t, names[i], created))
+                        {
+                            return created;
+                        }
                     }
                 }
                 catch
@@ -669,7 +924,6 @@ namespace UL10nForge.FontGuard
 
         private static object FindLiveTmpShader(Type tmpSettingsType, Type tmpFontType)
         {
-            // 1. Live shader from TMP_Settings.defaultFontAsset.material.shader
             try
             {
                 if (tmpSettingsType != null)
@@ -683,12 +937,12 @@ namespace UL10nForge.FontGuard
             {
             }
 
-            // 2. Live shader from any loaded TMP_FontAsset in the game
             try
             {
                 List<object> loaded = FindAllLoadedObjects(tmpFontType);
                 for (int i = 0; i < loaded.Count; i++)
                 {
+                    if (IsManagedTmpFont(loaded[i])) continue;
                     object sh = ExtractSupportedShaderFromFont(loaded[i]);
                     if (!IsUnityNull(sh)) return sh;
                 }
@@ -697,14 +951,18 @@ namespace UL10nForge.FontGuard
             {
             }
 
-            // 3. Shader.Find fallback
             Type shaderType = FindType("UnityEngine.Shader");
             if (shaderType != null)
             {
                 MethodInfo findMi = shaderType.GetMethod("Find", BindingFlags.Public | BindingFlags.Static, null, new Type[] { typeof(string) }, null);
                 if (findMi != null)
                 {
-                    string[] names = new string[] { "TextMeshPro/Distance Field", "TextMeshPro/Mobile/Distance Field" };
+                    string[] names = new string[]
+                    {
+                        "TextMeshPro/Mobile/Distance Field",
+                        "TextMeshPro/Distance Field",
+                        "TextMeshPro/Mobile/Distance Field Overlay"
+                    };
                     for (int i = 0; i < names.Length; i++)
                     {
                         try
@@ -749,34 +1007,69 @@ namespace UL10nForge.FontGuard
             }
         }
 
-        private static void HealTmpMaterialShader(object fontAsset, object liveShader)
+        private static void HealTmpMaterialShader(object fontAsset, object liveShader, bool forceUseLiveShader)
         {
             if (IsUnityNull(fontAsset) || IsUnityNull(liveShader)) return;
             try
             {
-                object mat = GetPropOrField(fontAsset, fontAsset.GetType(), "material");
-                if (IsUnityNull(mat)) return;
-                object curShader = GetPropOrField(mat, mat.GetType(), "shader");
-                if (!IsShaderSupported(curShader))
+                Type ft = fontAsset.GetType();
+                object mat = GetPropOrField(fontAsset, ft, "material");
+                object tex = GetPropOrField(fontAsset, ft, "atlasTexture") ?? GetPropOrField(fontAsset, ft, "atlas");
+                if (IsUnityNull(tex))
                 {
-                    SetPropOrField(mat, mat.GetType(), "shader", liveShader);
-                    SafeInfo("Healed unsupported TMP fallback shader using game's native TMP shader.");
+                    List<object> atList = SnapshotList(GetPropOrField(fontAsset, ft, "atlasTextures"));
+                    if (atList.Count > 0 && !IsUnityNull(atList[0])) tex = atList[0];
+                }
+
+                if (IsUnityNull(mat))
+                {
+                    Type matType = FindType("UnityEngine.Material");
+                    Type shaderType = FindType("UnityEngine.Shader");
+                    if (matType != null && shaderType != null)
+                    {
+                        ConstructorInfo mc = matType.GetConstructor(new Type[] { shaderType });
+                        if (mc != null)
+                        {
+                            mat = mc.Invoke(new object[] { liveShader });
+                            SetPropOrField(fontAsset, ft, "material", mat);
+                            DontDestroy(mat);
+                            SafeInfo("Reconstructed missing TMP material using game's live TMP shader.");
+                        }
+                    }
+                }
+                if (IsUnityNull(mat)) return;
+
+                Type mt = mat.GetType();
+                object curShader = GetPropOrField(mat, mt, "shader");
+                int matId = GetUnityInstanceId(mat);
+                bool needsSwap = forceUseLiveShader || !IsShaderSupported(curShader);
+                if (needsSwap && (matId == 0 || !HealedShaderIds.ContainsKey(matId)))
+                {
+                    SetPropOrField(mat, mt, "shader", liveShader);
+                    if (matId != 0) HealedShaderIds[matId] = true;
+                    SafeInfo("Healed TMP fallback material shader to game's live TMP shader.");
+                }
+
+                if (!IsUnityNull(tex))
+                {
+                    Type texBase = FindType("UnityEngine.Texture");
+                    MethodInfo getTex = mt.GetMethod("GetTexture", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(string) }, null);
+                    MethodInfo setTex = texBase != null
+                        ? mt.GetMethod("SetTexture", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(string), texBase }, null)
+                        : null;
+                    if (setTex != null)
+                    {
+                        object curTex = getTex != null ? getTex.Invoke(mat, new object[] { "_MainTex" }) : null;
+                        if (IsUnityNull(curTex))
+                        {
+                            setTex.Invoke(mat, new object[] { "_MainTex", tex });
+                        }
+                    }
                 }
             }
             catch
             {
             }
-        }
-
-        private static bool IsDynamicTmpFont(object fontAsset)
-        {
-            if (IsUnityNull(fontAsset)) return false;
-            object mode = GetPropOrField(fontAsset, fontAsset.GetType(), "atlasPopulationMode");
-            if (mode != null)
-            {
-                try { return Convert.ToInt32(mode) == 1; } catch { }
-            }
-            return false;
         }
 
         private static int GetTmpGlyphCount(object fontAsset)
@@ -818,41 +1111,141 @@ namespace UL10nForge.FontGuard
             return false;
         }
 
-        private static object CreateDynamicTmpFromFile(Type tmpFontType, Type fontType, string filePath, object liveShader)
-        {
-            if (tmpFontType == null || string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return null;
-            object created = null;
-            object srcFont = null;
+        // ── Layer 2: Universal Dynamic Multi-Atlas TMP Font Builder ─────────
 
-            // Strategy 1: TMP 3.2+ / Unity 6000 direct file-path CreateFontAsset(string, int, int, int, GlyphRenderMode, int, int[, bool])
+        private static object InvokeCreateFontAssetWithFont(Type tmpFontType, Type fontType, object srcFont)
+        {
+            if (tmpFontType == null || fontType == null || IsUnityNull(srcFont)) return null;
             MethodInfo[] methods = tmpFontType.GetMethods(BindingFlags.Public | BindingFlags.Static);
-            for (int i = 0; i < methods.Length && IsUnityNull(created); i++)
+            int[] preferredArities = new int[] { 9, 8, 7, 1 };
+            for (int a = 0; a < preferredArities.Length; a++)
             {
-                MethodInfo m = methods[i];
-                if (m.Name != "CreateFontAsset") continue;
-                ParameterInfo[] ps = m.GetParameters();
-                if (ps.Length >= 7 && ps.Length <= 8 && ps[0].ParameterType == typeof(string) && ps[1].ParameterType == typeof(int))
+                int want = preferredArities[a];
+                for (int i = 0; i < methods.Length; i++)
                 {
+                    MethodInfo m = methods[i];
+                    if (m.Name != "CreateFontAsset") continue;
+                    ParameterInfo[] ps = m.GetParameters();
+                    if (ps.Length != want || !ps[0].ParameterType.IsAssignableFrom(fontType)) continue;
+                    object[] args = BuildDynamicCreateArgs(ps, srcFont, false);
+                    if (args == null) continue;
                     try
                     {
-                        object[] args = new object[ps.Length];
-                        args[0] = filePath;
-                        args[1] = 0;   // faceIndex
-                        args[2] = 44;  // samplingPointSize
-                        args[3] = 5;   // atlasPadding
-                        args[4] = CoerceValue(4165, ps[4].ParameterType); // GlyphRenderMode.SDFAA
-                        args[5] = 1024; // atlasWidth
-                        args[6] = 1024; // atlasHeight
-                        if (ps.Length == 8) args[7] = true; // enableMultiAtlasSupport
-                        created = m.Invoke(null, args);
+                        object created = m.Invoke(null, args);
+                        if (!IsUnityNull(created)) return created;
                     }
                     catch
                     {
                     }
                 }
             }
+            return null;
+        }
 
-            // Strategy 2: TMP 1.4 / 2.x / 3.x / Unity 6000 via new Font(filePath) -> CreateFontAsset(Font, ...)
+        private static object InvokeCreateFontAssetWithFilePath(Type tmpFontType, string filePath)
+        {
+            if (tmpFontType == null || string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return null;
+            MethodInfo[] methods = tmpFontType.GetMethods(BindingFlags.Public | BindingFlags.Static);
+            int[] preferredArities = new int[] { 9, 8, 7 };
+            for (int a = 0; a < preferredArities.Length; a++)
+            {
+                int want = preferredArities[a];
+                for (int i = 0; i < methods.Length; i++)
+                {
+                    MethodInfo m = methods[i];
+                    if (m.Name != "CreateFontAsset") continue;
+                    ParameterInfo[] ps = m.GetParameters();
+                    if (ps.Length != want || ps[0].ParameterType != typeof(string) || ps[1].ParameterType != typeof(int)) continue;
+                    object[] args = BuildDynamicCreateArgs(ps, filePath, true);
+                    if (args == null) continue;
+                    try
+                    {
+                        object created = m.Invoke(null, args);
+                        if (!IsUnityNull(created)) return created;
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static object[] BuildDynamicCreateArgs(ParameterInfo[] ps, object firstArg, bool hasFaceIndexAt1)
+        {
+            object[] args = new object[ps.Length];
+            args[0] = firstArg;
+            if (ps.Length == 1) return args;
+
+            int intOrdinal = 0;
+            for (int i = 1; i < ps.Length; i++)
+            {
+                Type pt = ps[i].ParameterType;
+                string pname = (ps[i].Name ?? "").ToLowerInvariant();
+                if (pt == typeof(bool))
+                {
+                    args[i] = true;
+                }
+                else if (pt.IsEnum)
+                {
+                    string ename = pt.Name.ToLowerInvariant();
+                    if (ename.IndexOf("rendermode", StringComparison.Ordinal) >= 0)
+                    {
+                        args[i] = CoerceValue(4165, pt); // GlyphRenderMode.SDFAA
+                    }
+                    else if (ename.IndexOf("population", StringComparison.Ordinal) >= 0)
+                    {
+                        args[i] = CoerceValue(1, pt); // AtlasPopulationMode.Dynamic
+                    }
+                    else
+                    {
+                        args[i] = CoerceValue(0, pt);
+                    }
+                }
+                else if (pt == typeof(int))
+                {
+                    if (pname.IndexOf("face", StringComparison.Ordinal) >= 0 || (hasFaceIndexAt1 && i == 1))
+                    {
+                        args[i] = 0;
+                    }
+                    else if (pname.IndexOf("pad", StringComparison.Ordinal) >= 0)
+                    {
+                        args[i] = 5;
+                    }
+                    else if (pname.IndexOf("width", StringComparison.Ordinal) >= 0 || pname.IndexOf("height", StringComparison.Ordinal) >= 0)
+                    {
+                        args[i] = 1024;
+                    }
+                    else if (pname.IndexOf("size", StringComparison.Ordinal) >= 0 || pname.IndexOf("point", StringComparison.Ordinal) >= 0)
+                    {
+                        args[i] = 44;
+                    }
+                    else
+                    {
+                        int idx = hasFaceIndexAt1 ? (intOrdinal - 1) : intOrdinal;
+                        if (hasFaceIndexAt1 && intOrdinal == 0) args[i] = 0;
+                        else if (idx == 0) args[i] = 44;
+                        else if (idx == 1) args[i] = 5;
+                        else args[i] = 1024;
+                    }
+                    intOrdinal++;
+                }
+                else
+                {
+                    return null;
+                }
+            }
+            return args;
+        }
+
+        private static object CreateDynamicTmpFromFile(Type tmpFontType, Type fontType, string filePath, object liveShader)
+        {
+            if (tmpFontType == null || string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return null;
+            object created = null;
+            object srcFont = null;
+
+            created = InvokeCreateFontAssetWithFilePath(tmpFontType, filePath);
+
             if (IsUnityNull(created) && fontType != null)
             {
                 try
@@ -870,52 +1263,16 @@ namespace UL10nForge.FontGuard
 
                 if (!IsUnityNull(srcFont))
                 {
-                    // Prefer 8-arg (with multiAtlas=true), then 7-arg, then 1-arg
-                    int[] arities = new int[] { 8, 7, 1 };
-                    for (int a = 0; a < arities.Length && IsUnityNull(created); a++)
-                    {
-                        int want = arities[a];
-                        for (int i = 0; i < methods.Length && IsUnityNull(created); i++)
-                        {
-                            MethodInfo m = methods[i];
-                            if (m.Name != "CreateFontAsset") continue;
-                            ParameterInfo[] ps = m.GetParameters();
-                            if (ps.Length != want || !ps[0].ParameterType.IsAssignableFrom(fontType)) continue;
-                            try
-                            {
-                                object[] args;
-                                if (want == 1)
-                                {
-                                    args = new object[] { srcFont };
-                                }
-                                else
-                                {
-                                    args = new object[want];
-                                    args[0] = srcFont;
-                                    args[1] = 44;   // samplingPointSize
-                                    args[2] = 5;    // atlasPadding
-                                    args[3] = CoerceValue(4165, ps[3].ParameterType); // SDFAA
-                                    args[4] = 1024; // atlasWidth
-                                    args[5] = 1024; // atlasHeight
-                                    args[6] = CoerceValue(1, ps[6].ParameterType);    // AtlasPopulationMode.Dynamic
-                                    if (want == 8) args[7] = true; // enableMultiAtlasSupport
-                                }
-                                created = m.Invoke(null, args);
-                            }
-                            catch
-                            {
-                            }
-                        }
-                    }
+                    created = InvokeCreateFontAssetWithFont(tmpFontType, fontType, srcFont);
                 }
             }
 
             if (IsUnityNull(created)) return null;
 
-            ConfigureAndVerifyDynamicTmp(created, srcFont, "UL10nForge_Dyn_" + Path.GetFileNameWithoutExtension(filePath), liveShader);
+            ConfigureDynamicTmp(created, srcFont, "UL10nForge_Dyn_" + Path.GetFileNameWithoutExtension(filePath), liveShader);
             if (!SmokeTestDynamicTmp(created))
             {
-                SafeWarn("Dynamic TMP font failed smoke test for: " + Path.GetFileName(filePath));
+                SafeWarn("Dynamic TMP font failed CJK smoke test for: " + Path.GetFileName(filePath));
                 return null;
             }
             return created;
@@ -923,7 +1280,6 @@ namespace UL10nForge.FontGuard
 
         private static object CreateDynamicTmpOsFallback(Type tmpFontType, Type fontType, object liveShader)
         {
-            // 1. Try physical OS CJK font files (works across TMP 1.4 ~ Unity 6000!)
             string[] osPaths = FindWindowsCjkFontFiles(fontType);
             for (int i = 0; i < osPaths.Length; i++)
             {
@@ -931,7 +1287,39 @@ namespace UL10nForge.FontGuard
                 if (!IsUnityNull(f)) return f;
             }
 
-            // 2. Fallback: TMP 3.2+ / Unity 6000 OS family overload CreateFontAsset(string family, string style, int size)
+            if (fontType != null)
+            {
+                try
+                {
+                    MethodInfo createOsMi = fontType.GetMethod("CreateDynamicFontFromOSFont", BindingFlags.Public | BindingFlags.Static, null, new Type[] { typeof(string), typeof(int) }, null);
+                    if (createOsMi != null)
+                    {
+                        string[] families = new string[] { _config.OsFont, "Microsoft YaHei", "SimHei", "SimSun", "DengXian" };
+                        for (int i = 0; i < families.Length; i++)
+                        {
+                            if (string.IsNullOrEmpty(families[i])) continue;
+                            try
+                            {
+                                object osFont = createOsMi.Invoke(null, new object[] { families[i], 44 });
+                                if (IsUnityNull(osFont)) continue;
+                                object created = InvokeCreateFontAssetWithFont(tmpFontType, fontType, osFont);
+                                if (!IsUnityNull(created))
+                                {
+                                    ConfigureDynamicTmp(created, osFont, "UL10nForge_OSFont_" + families[i], liveShader);
+                                    if (SmokeTestDynamicTmp(created)) return created;
+                                }
+                            }
+                            catch
+                            {
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+
             try
             {
                 MethodInfo m = tmpFontType.GetMethod("CreateFontAsset", BindingFlags.Public | BindingFlags.Static, null, new Type[] { typeof(string), typeof(string), typeof(int) }, null);
@@ -946,7 +1334,7 @@ namespace UL10nForge.FontGuard
                             object f = m.Invoke(null, new object[] { families[i], "", 44 });
                             if (!IsUnityNull(f))
                             {
-                                ConfigureAndVerifyDynamicTmp(f, null, "UL10nForge_OS_" + families[i], liveShader);
+                                ConfigureDynamicTmp(f, null, "UL10nForge_OS_" + families[i], liveShader);
                                 if (SmokeTestDynamicTmp(f)) return f;
                             }
                         }
@@ -967,7 +1355,6 @@ namespace UL10nForge.FontGuard
             List<string> paths = new List<string>();
             string[] preferredNames = new string[] { "msyh.ttc", "msyh.ttf", "simhei.ttf", "simsun.ttc", "deng.ttf" };
 
-            // Query Unity Font.GetPathsToOSFonts() first if available
             try
             {
                 if (fontType != null)
@@ -994,7 +1381,6 @@ namespace UL10nForge.FontGuard
             {
             }
 
-            // Direct Windows Fonts folder fallback (.NET 3.5 compatible)
             string winDir = Environment.GetEnvironmentVariable("WINDIR");
             if (string.IsNullOrEmpty(winDir)) winDir = @"C:\Windows";
             if (!string.IsNullOrEmpty(winDir))
@@ -1009,13 +1395,13 @@ namespace UL10nForge.FontGuard
             return paths.ToArray();
         }
 
-        private static void ConfigureAndVerifyDynamicTmp(object tmpFont, object srcFont, string assetName, object liveShader)
+        private static void ConfigureDynamicTmp(object tmpFont, object srcFont, string assetName, object liveShader)
         {
             Type t = tmpFont.GetType();
             SetPropOrField(tmpFont, t, "name", assetName);
             SetPropOrField(tmpFont, t, "isMultiAtlasTexturesEnabled", true);
             SetPropOrField(tmpFont, t, "atlasPopulationMode", 1);
-            HealTmpMaterialShader(tmpFont, liveShader);
+            HealTmpMaterialShader(tmpFont, liveShader, false);
             DontDestroy(tmpFont);
             if (!IsUnityNull(srcFont)) DontDestroy(srcFont);
             object mat = GetPropOrField(tmpFont, t, "material");
@@ -1039,27 +1425,111 @@ namespace UL10nForge.FontGuard
                     ParameterInfo[] ps = m.GetParameters();
                     if (ps.Length == 1 && ps[0].ParameterType == typeof(string))
                     {
-                        m.Invoke(tmpFont, new object[] { "的一是在中「」×→" });
-                        return GetTmpGlyphCount(tmpFont) >= 4;
+                        m.Invoke(tmpFont, new object[] { "的一是在中文测试「」" });
+                        return HasCjkGlyphs(tmpFont);
                     }
                     if (ps.Length == 2 && ps[0].ParameterType == typeof(string) && ps[1].IsOut)
                     {
-                        object[] args = new object[] { "的一是在中「」×→", null };
+                        object[] args = new object[] { "的一是在中文测试「」", null };
                         m.Invoke(tmpFont, args);
-                        return GetTmpGlyphCount(tmpFont) >= 4;
+                        return HasCjkGlyphs(tmpFont);
+                    }
+                    if (ps.Length == 3 && ps[0].ParameterType == typeof(string) && ps[1].IsOut && ps[2].ParameterType == typeof(bool))
+                    {
+                        object[] args = new object[] { "的一是在中文测试「」", null, false };
+                        m.Invoke(tmpFont, args);
+                        return HasCjkGlyphs(tmpFont);
                     }
                 }
             }
             catch
             {
             }
-            // If TryAddCharacters signature wasn't found, still accept if font created cleanly
-            return !IsUnityNull(tmpFont);
+            return HasCjkGlyphs(tmpFont);
         }
 
-        // ── Stage C: Legacy TMP 1.0–1.3 Runtime SDF Builder (Unity 5.x/2017/2018/2019) ──
+        // ── Layer 3: Direct AssetBundle.LoadFromFile TMP Fallback ───────────
 
-        private static object CreateLegacyTmpFromSdfPack(Type tmpFontType, string packPath, object liveShader)
+        private static object LoadTmpFontFromAssetBundle(Type tmpFontType, string bundlePath, object liveShader)
+        {
+            if (tmpFontType == null || string.IsNullOrEmpty(bundlePath) || !File.Exists(bundlePath)) return null;
+            try
+            {
+                Type abType = FindType("UnityEngine.AssetBundle");
+                if (abType == null) return null;
+                MethodInfo loadMi = abType.GetMethod("LoadFromFile", BindingFlags.Public | BindingFlags.Static, null, new Type[] { typeof(string) }, null);
+                if (loadMi == null) return null;
+                object bundle = loadMi.Invoke(null, new object[] { bundlePath });
+                if (IsUnityNull(bundle)) return null;
+
+                object loadedArr = null;
+                MethodInfo[] abMs = abType.GetMethods(BindingFlags.Public | BindingFlags.Instance);
+                for (int i = 0; i < abMs.Length; i++)
+                {
+                    MethodInfo m = abMs[i];
+                    if (m.Name == "LoadAllAssets" && !m.IsGenericMethod && m.GetParameters().Length == 1)
+                    {
+                        object typeArg = ToUnityTypeArg(tmpFontType, m.GetParameters()[0].ParameterType);
+                        loadedArr = m.Invoke(bundle, new object[] { typeArg });
+                        break;
+                    }
+                }
+                List<object> assets = SnapshotList(loadedArr);
+                for (int i = 0; i < assets.Count; i++)
+                {
+                    object f = assets[i];
+                    if (IsUnityNull(f) || !tmpFontType.IsInstanceOfType(f)) continue;
+                    HealTmpMaterialShader(f, liveShader, true);
+                    InvokeReadFontDefinition(f);
+                    if (HasCjkGlyphs(f))
+                    {
+                        DontDestroy(f);
+                        object mat = GetPropOrField(f, f.GetType(), "material");
+                        if (!IsUnityNull(mat)) DontDestroy(mat);
+                        List<object> texs = SnapshotList(GetPropOrField(f, f.GetType(), "atlasTextures"));
+                        for (int k = 0; k < texs.Count; k++) DontDestroy(texs[k]);
+                        return f;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                SafeWarn("Layer 3 AssetBundle direct load skipped: " + UnwrapEx(ex));
+            }
+            return null;
+        }
+
+        private static void InvokeReadFontDefinition(object fontAsset)
+        {
+            if (IsUnityNull(fontAsset)) return;
+            Type t = fontAsset.GetType();
+            string[] names = new string[] { "ReadFontAssetDefinition", "ReadFontDefinition" };
+            for (int i = 0; i < names.Length; i++)
+            {
+                try
+                {
+                    MethodInfo mi = t.GetMethod(names[i], BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                    if (mi != null)
+                    {
+                        mi.Invoke(fontAsset, null);
+                        return;
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        // ── Layer 4: Engine-Version-Agnostic In-Memory SDF Builder (Legacy 1.x + Modern 1.1.0) ──
+
+        private sealed class SdfGlyphRec
+        {
+            public int Id;
+            public float X, YTop, W, H, XOffset, YOffset, XAdvance, Scale;
+        }
+
+        private static object CreateTmpFromSdfPack(Type tmpFontType, string packPath, object liveShader)
         {
             if (tmpFontType == null || IsUnityNull(liveShader) || !File.Exists(packPath)) return null;
             Type texType = FindType("UnityEngine.Texture2D");
@@ -1067,13 +1537,15 @@ namespace UL10nForge.FontGuard
             Type matType = FindType("UnityEngine.Material");
             Type shaderType = FindType("UnityEngine.Shader");
             Type soType = FindType("UnityEngine.ScriptableObject");
-            Type faceInfoType = FindType("TMPro.FaceInfo");
-            Type glyphType = FindType("TMPro.TMP_Glyph");
-            Type kerningType = FindType("TMPro.KerningTable");
-            if (texType == null || texFmtType == null || matType == null || shaderType == null || soType == null || faceInfoType == null || glyphType == null)
-            {
-                return null;
-            }
+            if (texType == null || texFmtType == null || matType == null || shaderType == null || soType == null) return null;
+
+            int atlasW, atlasH;
+            float gradScale;
+            string faceName;
+            float[] faceVals = new float[19];
+            int charCount;
+            SdfGlyphRec[] glyphs;
+            byte[] pixels;
 
             using (FileStream fs = File.OpenRead(packPath))
             using (GZipStream gz = new GZipStream(fs, CompressionMode.Decompress))
@@ -1083,140 +1555,310 @@ namespace UL10nForge.FontGuard
                 if (magic.Length != 8 || Encoding.ASCII.GetString(magic) != "UL10NSDF") return null;
                 uint ver = br.ReadUInt32();
                 if (ver != 1) return null;
-                int atlasW = br.ReadInt32();
-                int atlasH = br.ReadInt32();
-                float gradScale = br.ReadSingle();
+                atlasW = br.ReadInt32();
+                atlasH = br.ReadInt32();
+                gradScale = br.ReadSingle();
                 ushort nameLen = br.ReadUInt16();
-                string faceName = Encoding.UTF8.GetString(br.ReadBytes(nameLen));
-
-                object face = Activator.CreateInstance(faceInfoType);
-                SetPropOrField(face, faceInfoType, "Name", faceName);
-                SetPropOrField(face, faceInfoType, "PointSize", br.ReadSingle());
-                SetPropOrField(face, faceInfoType, "Scale", br.ReadSingle());
-                SetPropOrField(face, faceInfoType, "LineHeight", br.ReadSingle());
-                SetPropOrField(face, faceInfoType, "Baseline", br.ReadSingle());
-                SetPropOrField(face, faceInfoType, "Ascender", br.ReadSingle());
-                SetPropOrField(face, faceInfoType, "CapHeight", br.ReadSingle());
-                SetPropOrField(face, faceInfoType, "Descender", br.ReadSingle());
-                SetPropOrField(face, faceInfoType, "CenterLine", br.ReadSingle());
-                SetPropOrField(face, faceInfoType, "SuperscriptOffset", br.ReadSingle());
-                SetPropOrField(face, faceInfoType, "SubscriptOffset", br.ReadSingle());
-                SetPropOrField(face, faceInfoType, "SubSize", br.ReadSingle());
-                SetPropOrField(face, faceInfoType, "Underline", br.ReadSingle());
-                SetPropOrField(face, faceInfoType, "UnderlineThickness", br.ReadSingle());
-                SetPropOrField(face, faceInfoType, "strikethrough", br.ReadSingle());
-                SetPropOrField(face, faceInfoType, "strikethroughThickness", br.ReadSingle());
-                SetPropOrField(face, faceInfoType, "TabWidth", br.ReadSingle());
-                SetPropOrField(face, faceInfoType, "Padding", br.ReadSingle());
-                SetPropOrField(face, faceInfoType, "AtlasWidth", br.ReadSingle());
-                SetPropOrField(face, faceInfoType, "AtlasHeight", br.ReadSingle());
-                int charCount = br.ReadInt32();
-                SetPropOrField(face, faceInfoType, "CharacterCount", charCount);
+                faceName = Encoding.UTF8.GetString(br.ReadBytes(nameLen));
+                for (int i = 0; i < 19; i++) faceVals[i] = br.ReadSingle();
+                charCount = br.ReadInt32();
 
                 int glyphCount = br.ReadInt32();
-                Array glyphArr = Array.CreateInstance(glyphType, glyphCount);
-                FieldInfo fId = glyphType.GetField("id", BindingFlags.Public | BindingFlags.Instance);
-                FieldInfo fX = glyphType.GetField("x", BindingFlags.Public | BindingFlags.Instance);
-                FieldInfo fY = glyphType.GetField("y", BindingFlags.Public | BindingFlags.Instance);
-                FieldInfo fW = glyphType.GetField("width", BindingFlags.Public | BindingFlags.Instance);
-                FieldInfo fH = glyphType.GetField("height", BindingFlags.Public | BindingFlags.Instance);
-                FieldInfo fXo = glyphType.GetField("xOffset", BindingFlags.Public | BindingFlags.Instance);
-                FieldInfo fYo = glyphType.GetField("yOffset", BindingFlags.Public | BindingFlags.Instance);
-                FieldInfo fXa = glyphType.GetField("xAdvance", BindingFlags.Public | BindingFlags.Instance);
-                FieldInfo fSc = glyphType.GetField("scale", BindingFlags.Public | BindingFlags.Instance);
-
+                glyphs = new SdfGlyphRec[glyphCount];
                 for (int i = 0; i < glyphCount; i++)
                 {
-                    object g = Activator.CreateInstance(glyphType);
-                    int gid = br.ReadInt32();
-                    float gx = br.ReadSingle();
-                    float gy = br.ReadSingle();
-                    float gw = br.ReadSingle();
-                    float gh = br.ReadSingle();
-                    float gxo = br.ReadSingle();
-                    float gyo = br.ReadSingle();
-                    float gxa = br.ReadSingle();
-                    float gsc = br.ReadSingle();
-                    if (fId != null) fId.SetValue(g, gid);
-                    if (fX != null) fX.SetValue(g, gx);
-                    if (fY != null) fY.SetValue(g, gy);
-                    if (fW != null) fW.SetValue(g, gw);
-                    if (fH != null) fH.SetValue(g, gh);
-                    if (fXo != null) fXo.SetValue(g, gxo);
-                    if (fYo != null) fYo.SetValue(g, gyo);
-                    if (fXa != null) fXa.SetValue(g, gxa);
-                    if (fSc != null) fSc.SetValue(g, gsc);
-                    glyphArr.SetValue(g, i);
+                    SdfGlyphRec r = new SdfGlyphRec();
+                    r.Id = br.ReadInt32();
+                    r.X = br.ReadSingle();
+                    r.YTop = br.ReadSingle();
+                    r.W = br.ReadSingle();
+                    r.H = br.ReadSingle();
+                    r.XOffset = br.ReadSingle();
+                    r.YOffset = br.ReadSingle();
+                    r.XAdvance = br.ReadSingle();
+                    r.Scale = br.ReadSingle();
+                    glyphs[i] = r;
                 }
 
                 int pixelLen = br.ReadInt32();
                 if (pixelLen != atlasW * atlasH) return null;
-                byte[] pixels = br.ReadBytes(pixelLen);
+                pixels = br.ReadBytes(pixelLen);
                 if (pixels.Length != pixelLen) return null;
+            }
 
-                // Construct Texture2D(atlasW, atlasH, Alpha8, false)
-                ConstructorInfo texCtor = texType.GetConstructor(new Type[] { typeof(int), typeof(int), texFmtType, typeof(bool) });
-                if (texCtor == null) return null;
-                object tex = texCtor.Invoke(new object[] { atlasW, atlasH, Enum.ToObject(texFmtType, 1), false });
-                SetPropOrField(tex, texType, "name", "UL10nForge_Legacy_Atlas");
-                MethodInfo loadRaw = null;
-                MethodInfo[] texMs = texType.GetMethods(BindingFlags.Public | BindingFlags.Instance);
-                for (int i = 0; i < texMs.Length; i++)
+            ConstructorInfo texCtor = texType.GetConstructor(new Type[] { typeof(int), typeof(int), texFmtType, typeof(bool) });
+            if (texCtor == null) return null;
+            object tex = texCtor.Invoke(new object[] { atlasW, atlasH, Enum.ToObject(texFmtType, 1), false });
+            SetPropOrField(tex, texType, "name", "UL10nForge_MemSDF_Atlas");
+            MethodInfo loadRaw = null;
+            MethodInfo[] texMs = texType.GetMethods(BindingFlags.Public | BindingFlags.Instance);
+            for (int i = 0; i < texMs.Length; i++)
+            {
+                if (texMs[i].Name == "LoadRawTextureData" && texMs[i].GetParameters().Length == 1)
                 {
-                    if (texMs[i].Name == "LoadRawTextureData" && texMs[i].GetParameters().Length == 1)
+                    ParameterInfo p0 = texMs[i].GetParameters()[0];
+                    if (p0.ParameterType == typeof(byte[]) || p0.ParameterType.Name.IndexOf("StructArray", StringComparison.Ordinal) >= 0)
                     {
-                        ParameterInfo p0 = texMs[i].GetParameters()[0];
-                        if (p0.ParameterType == typeof(byte[]) || p0.ParameterType.Name.IndexOf("StructArray", StringComparison.Ordinal) >= 0)
-                        {
-                            loadRaw = texMs[i];
-                            break;
-                        }
+                        loadRaw = texMs[i];
+                        break;
                     }
                 }
-                if (loadRaw == null) return null;
-                loadRaw.Invoke(tex, new object[] { ConvertArrayArg(pixels, loadRaw.GetParameters()[0].ParameterType) });
-                MethodInfo applyMi = texType.GetMethod("Apply", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(bool), typeof(bool) }, null);
-                if (applyMi != null) applyMi.Invoke(tex, new object[] { false, true });
+            }
+            if (loadRaw == null) return null;
+            loadRaw.Invoke(tex, new object[] { ConvertArrayArg(pixels, loadRaw.GetParameters()[0].ParameterType) });
+            MethodInfo applyMi = texType.GetMethod("Apply", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(bool), typeof(bool) }, null);
+            if (applyMi != null) applyMi.Invoke(tex, new object[] { false, true });
 
-                // Construct Material(liveShader)
-                ConstructorInfo matCtor = matType.GetConstructor(new Type[] { shaderType });
-                if (matCtor == null) return null;
-                object mat = matCtor.Invoke(new object[] { liveShader });
-                SetPropOrField(mat, matType, "name", "UL10nForge_Legacy_SDF_Mat");
-                MethodInfo setTex = matType.GetMethod("SetTexture", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(string), FindType("UnityEngine.Texture") }, null);
-                MethodInfo setFloat = matType.GetMethod("SetFloat", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(string), typeof(float) }, null);
-                if (setTex != null) setTex.Invoke(mat, new object[] { "_MainTex", tex });
-                if (setFloat != null)
+            ConstructorInfo matCtor = matType.GetConstructor(new Type[] { shaderType });
+            if (matCtor == null) return null;
+            object mat = matCtor.Invoke(new object[] { liveShader });
+            SetPropOrField(mat, matType, "name", "UL10nForge_MemSDF_Mat");
+            MethodInfo setTex = matType.GetMethod("SetTexture", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(string), FindType("UnityEngine.Texture") }, null);
+            MethodInfo setFloat = matType.GetMethod("SetFloat", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(string), typeof(float) }, null);
+            if (setTex != null) setTex.Invoke(mat, new object[] { "_MainTex", tex });
+            if (setFloat != null)
+            {
+                setFloat.Invoke(mat, new object[] { "_TextureWidth", (float)atlasW });
+                setFloat.Invoke(mat, new object[] { "_TextureHeight", (float)atlasH });
+                setFloat.Invoke(mat, new object[] { "_GradientScale", gradScale });
+                setFloat.Invoke(mat, new object[] { "_ScaleRatioA", 1f });
+                setFloat.Invoke(mat, new object[] { "_ScaleRatioB", 1f });
+                setFloat.Invoke(mat, new object[] { "_ScaleRatioC", 1f });
+                setFloat.Invoke(mat, new object[] { "_WeightBold", 0.75f });
+                setFloat.Invoke(mat, new object[] { "_WeightNormal", 0f });
+            }
+
+            object fontAsset = CreateScriptableObject(soType, tmpFontType);
+            if (IsUnityNull(fontAsset)) return null;
+
+            Type modernCharType = FindType("TMPro.TMP_Character");
+            Type modernGlyphType = FindType("UnityEngine.TextCore.Glyph");
+            Type modernFaceType = FindType("UnityEngine.TextCore.FaceInfo");
+            if (modernCharType != null && modernGlyphType != null && modernFaceType != null
+                && GetMemberValueType(tmpFontType, "m_CharacterTable", false) != null)
+            {
+                if (PopulateModernTmpFontAsset(fontAsset, tmpFontType, tex, texType, mat, atlasW, atlasH, faceName, faceVals, glyphs, modernFaceType, modernGlyphType, modernCharType))
                 {
-                    setFloat.Invoke(mat, new object[] { "_TextureWidth", (float)atlasW });
-                    setFloat.Invoke(mat, new object[] { "_TextureHeight", (float)atlasH });
-                    setFloat.Invoke(mat, new object[] { "_GradientScale", gradScale });
-                    setFloat.Invoke(mat, new object[] { "_ScaleRatioA", 1f });
-                    setFloat.Invoke(mat, new object[] { "_ScaleRatioB", 1f });
-                    setFloat.Invoke(mat, new object[] { "_ScaleRatioC", 1f });
-                    setFloat.Invoke(mat, new object[] { "_WeightBold", 0.75f });
-                    setFloat.Invoke(mat, new object[] { "_WeightNormal", 0f });
+                    DontDestroy(tex);
+                    DontDestroy(mat);
+                    DontDestroy(fontAsset);
+                    return fontAsset;
                 }
+            }
 
-                // ScriptableObject.CreateInstance(TMP_FontAsset)
-                object fontAsset = null;
-                MethodInfo[] soMs = soType.GetMethods(BindingFlags.Public | BindingFlags.Static);
-                for (int i = 0; i < soMs.Length; i++)
+            Type legacyFaceType = FindType("TMPro.FaceInfo");
+            Type legacyGlyphType = FindType("TMPro.TMP_Glyph");
+            if (legacyFaceType != null && legacyGlyphType != null)
+            {
+                if (PopulateLegacyTmpFontAsset(fontAsset, tmpFontType, tex, mat, faceName, faceVals, charCount, glyphs, legacyFaceType, legacyGlyphType))
                 {
-                    if (soMs[i].Name == "CreateInstance" && !soMs[i].IsGenericMethod && soMs[i].GetParameters().Length == 1)
+                    DontDestroy(tex);
+                    DontDestroy(mat);
+                    DontDestroy(fontAsset);
+                    return fontAsset;
+                }
+            }
+            return null;
+        }
+
+        private static object CreateScriptableObject(Type soType, Type targetType)
+        {
+            MethodInfo[] soMs = soType.GetMethods(BindingFlags.Public | BindingFlags.Static);
+            for (int i = 0; i < soMs.Length; i++)
+            {
+                if (soMs[i].Name == "CreateInstance" && !soMs[i].IsGenericMethod && soMs[i].GetParameters().Length == 1)
+                {
+                    Type p0t = soMs[i].GetParameters()[0].ParameterType;
+                    if (p0t == typeof(Type) || p0t.Name == "Type")
                     {
-                        Type p0t = soMs[i].GetParameters()[0].ParameterType;
-                        if (p0t == typeof(Type) || p0t.Name == "Type")
-                        {
-                            fontAsset = soMs[i].Invoke(null, new object[] { ToUnityTypeArg(tmpFontType, p0t) });
-                            break;
-                        }
+                        return soMs[i].Invoke(null, new object[] { ToUnityTypeArg(targetType, p0t) });
                     }
                 }
-                if (IsUnityNull(fontAsset)) return null;
+            }
+            return null;
+        }
 
-                SetPropOrField(fontAsset, tmpFontType, "name", "UL10nForge_Legacy_SDF");
-                SetPropOrField(fontAsset, tmpFontType, "fontAssetType", 1); // SDF
+        private static bool PopulateModernTmpFontAsset(
+            object fontAsset,
+            Type tmpFontType,
+            object tex,
+            Type texType,
+            object mat,
+            int atlasW,
+            int atlasH,
+            string faceName,
+            float[] fv,
+            SdfGlyphRec[] glyphs,
+            Type faceType,
+            Type glyphType,
+            Type charType)
+        {
+            try
+            {
+                Type rectType = FindType("UnityEngine.TextCore.GlyphRect");
+                Type metricsType = FindType("UnityEngine.TextCore.GlyphMetrics");
+                if (rectType == null || metricsType == null) return false;
+
+                object face = Activator.CreateInstance(faceType);
+                SetPropOrField(face, faceType, "familyName", faceName);
+                SetPropOrField(face, faceType, "styleName", "Regular");
+                SetPropOrField(face, faceType, "pointSize", (int)Math.Round(fv[0]));
+                SetPropOrField(face, faceType, "scale", fv[1] > 0f ? fv[1] : 1f);
+                SetPropOrField(face, faceType, "lineHeight", fv[2]);
+                SetPropOrField(face, faceType, "baseline", fv[3]);
+                SetPropOrField(face, faceType, "ascentLine", fv[4]);
+                SetPropOrField(face, faceType, "capLine", fv[5]);
+                SetPropOrField(face, faceType, "descentLine", fv[6]);
+                SetPropOrField(face, faceType, "meanLine", fv[7]);
+                SetPropOrField(face, faceType, "superscriptOffset", fv[8]);
+                SetPropOrField(face, faceType, "subscriptOffset", fv[9]);
+                SetPropOrField(face, faceType, "subscriptSize", fv[10]);
+                SetPropOrField(face, faceType, "underlineOffset", fv[11]);
+                SetPropOrField(face, faceType, "underlineThickness", fv[12]);
+                SetPropOrField(face, faceType, "strikethroughOffset", fv[13]);
+                SetPropOrField(face, faceType, "strikethroughThickness", fv[14]);
+                SetPropOrField(face, faceType, "tabWidth", fv[15]);
+
+                SetPropOrField(fontAsset, tmpFontType, "name", "UL10nForge_MemSDF_Modern");
+                SetPropOrField(fontAsset, tmpFontType, "m_Version", "1.1.0");
+                SetPropOrField(fontAsset, tmpFontType, "faceInfo", face);
+                SetPropOrField(fontAsset, tmpFontType, "m_FaceInfo", face);
+                SetPropOrField(fontAsset, tmpFontType, "atlasPopulationMode", 0);
+                SetPropOrField(fontAsset, tmpFontType, "m_AtlasPopulationMode", 0);
+                SetPropOrField(fontAsset, tmpFontType, "m_AtlasWidth", atlasW);
+                SetPropOrField(fontAsset, tmpFontType, "m_AtlasHeight", atlasH);
+                SetPropOrField(fontAsset, tmpFontType, "m_AtlasPadding", (int)Math.Round(fv[16]));
+                SetPropOrField(fontAsset, tmpFontType, "m_AtlasRenderMode", 4165);
+                SetPropOrField(fontAsset, tmpFontType, "material", mat);
+
+                Array texArr = Array.CreateInstance(texType, 1);
+                texArr.SetValue(tex, 0);
+                SetPropOrField(fontAsset, tmpFontType, "atlasTextures", texArr);
+                SetPropOrField(fontAsset, tmpFontType, "m_AtlasTextures", texArr);
+                SetPropOrField(fontAsset, tmpFontType, "m_AtlasTextureIndex", 0);
+
+                object glyphList = GetPropOrField(fontAsset, tmpFontType, "glyphTable") ?? GetPropOrField(fontAsset, tmpFontType, "m_GlyphTable");
+                if (glyphList == null)
+                {
+                    Type glt = GetMemberValueType(tmpFontType, "m_GlyphTable", false) ?? GetMemberValueType(tmpFontType, "glyphTable", false);
+                    if (glt != null)
+                    {
+                        glyphList = Activator.CreateInstance(glt);
+                        SetPropOrField(fontAsset, tmpFontType, "m_GlyphTable", glyphList);
+                    }
+                }
+                object charList = GetPropOrField(fontAsset, tmpFontType, "characterTable") ?? GetPropOrField(fontAsset, tmpFontType, "m_CharacterTable");
+                if (charList == null)
+                {
+                    Type clt = GetMemberValueType(tmpFontType, "m_CharacterTable", false) ?? GetMemberValueType(tmpFontType, "characterTable", false);
+                    if (clt != null)
+                    {
+                        charList = Activator.CreateInstance(clt);
+                        SetPropOrField(fontAsset, tmpFontType, "m_CharacterTable", charList);
+                    }
+                }
+                if (glyphList == null || charList == null) return false;
+
+                ConstructorInfo rectCtor = rectType.GetConstructor(new Type[] { typeof(int), typeof(int), typeof(int), typeof(int) });
+                ConstructorInfo metCtor = metricsType.GetConstructor(new Type[] { typeof(float), typeof(float), typeof(float), typeof(float), typeof(float) });
+                ConstructorInfo glyphCtor = glyphType.GetConstructor(new Type[] { typeof(uint), metricsType, rectType, typeof(float), typeof(int) });
+                ConstructorInfo charCtor = charType.GetConstructor(new Type[] { typeof(uint), glyphType })
+                    ?? charType.GetConstructor(new Type[] { typeof(uint), tmpFontType, glyphType });
+                MethodInfo glyphAdd = glyphList.GetType().GetMethod("Add", BindingFlags.Public | BindingFlags.Instance);
+                MethodInfo charAdd = charList.GetType().GetMethod("Add", BindingFlags.Public | BindingFlags.Instance);
+                if (rectCtor == null || metCtor == null || glyphCtor == null || charCtor == null || glyphAdd == null || charAdd == null)
+                {
+                    return false;
+                }
+                bool charCtorHas3 = charCtor.GetParameters().Length == 3;
+
+                for (int i = 0; i < glyphs.Length; i++)
+                {
+                    SdfGlyphRec r = glyphs[i];
+                    uint idx = (uint)(i + 1);
+                    int rx = (int)Math.Round(r.X);
+                    int rw = (int)Math.Round(r.W);
+                    int rh = (int)Math.Round(r.H);
+                    int ry = atlasH - (int)Math.Round(r.YTop) - rh;
+                    if (ry < 0) ry = 0;
+
+                    object rect = rectCtor.Invoke(new object[] { rx, ry, rw, rh });
+                    object met = metCtor.Invoke(new object[] { r.W, r.H, r.XOffset, r.YOffset, r.XAdvance });
+                    object gObj = glyphCtor.Invoke(new object[] { idx, met, rect, r.Scale > 0f ? r.Scale : 1f, 0 });
+                    glyphAdd.Invoke(glyphList, new object[] { gObj });
+
+                    object cObj = charCtorHas3
+                        ? charCtor.Invoke(new object[] { (uint)r.Id, fontAsset, gObj })
+                        : charCtor.Invoke(new object[] { (uint)r.Id, gObj });
+                    charAdd.Invoke(charList, new object[] { cObj });
+                }
+
+                InvokeReadFontDefinition(fontAsset);
+                return HasCjkGlyphs(fontAsset);
+            }
+            catch (Exception ex)
+            {
+                SafeWarn("Layer 4 Modern SDF build failed: " + UnwrapEx(ex));
+                return false;
+            }
+        }
+
+        private static bool PopulateLegacyTmpFontAsset(
+            object fontAsset,
+            Type tmpFontType,
+            object tex,
+            object mat,
+            string faceName,
+            float[] fv,
+            int charCount,
+            SdfGlyphRec[] glyphs,
+            Type faceInfoType,
+            Type glyphType)
+        {
+            try
+            {
+                object face = Activator.CreateInstance(faceInfoType);
+                SetPropOrField(face, faceInfoType, "Name", faceName);
+                SetPropOrField(face, faceInfoType, "PointSize", fv[0]);
+                SetPropOrField(face, faceInfoType, "Scale", fv[1]);
+                SetPropOrField(face, faceInfoType, "LineHeight", fv[2]);
+                SetPropOrField(face, faceInfoType, "Baseline", fv[3]);
+                SetPropOrField(face, faceInfoType, "Ascender", fv[4]);
+                SetPropOrField(face, faceInfoType, "CapHeight", fv[5]);
+                SetPropOrField(face, faceInfoType, "Descender", fv[6]);
+                SetPropOrField(face, faceInfoType, "CenterLine", fv[7]);
+                SetPropOrField(face, faceInfoType, "SuperscriptOffset", fv[8]);
+                SetPropOrField(face, faceInfoType, "SubscriptOffset", fv[9]);
+                SetPropOrField(face, faceInfoType, "SubSize", fv[10]);
+                SetPropOrField(face, faceInfoType, "Underline", fv[11]);
+                SetPropOrField(face, faceInfoType, "UnderlineThickness", fv[12]);
+                SetPropOrField(face, faceInfoType, "strikethrough", fv[13]);
+                SetPropOrField(face, faceInfoType, "strikethroughThickness", fv[14]);
+                SetPropOrField(face, faceInfoType, "TabWidth", fv[15]);
+                SetPropOrField(face, faceInfoType, "Padding", fv[16]);
+                SetPropOrField(face, faceInfoType, "AtlasWidth", fv[17]);
+                SetPropOrField(face, faceInfoType, "AtlasHeight", fv[18]);
+                SetPropOrField(face, faceInfoType, "CharacterCount", charCount);
+
+                Array glyphArr = Array.CreateInstance(glyphType, glyphs.Length);
+                for (int i = 0; i < glyphs.Length; i++)
+                {
+                    SdfGlyphRec r = glyphs[i];
+                    object g = Activator.CreateInstance(glyphType);
+                    SetPropOrField(g, glyphType, "id", r.Id);
+                    SetPropOrField(g, glyphType, "x", r.X);
+                    SetPropOrField(g, glyphType, "y", r.YTop);
+                    SetPropOrField(g, glyphType, "width", r.W);
+                    SetPropOrField(g, glyphType, "height", r.H);
+                    SetPropOrField(g, glyphType, "xOffset", r.XOffset);
+                    SetPropOrField(g, glyphType, "yOffset", r.YOffset);
+                    SetPropOrField(g, glyphType, "xAdvance", r.XAdvance);
+                    SetPropOrField(g, glyphType, "scale", r.Scale);
+                    glyphArr.SetValue(g, i);
+                }
+
+                SetPropOrField(fontAsset, tmpFontType, "name", "UL10nForge_MemSDF_Legacy");
+                SetPropOrField(fontAsset, tmpFontType, "fontAssetType", 1);
                 SetPropOrField(fontAsset, tmpFontType, "atlas", tex);
                 SetPropOrField(fontAsset, tmpFontType, "material", mat);
 
@@ -1230,6 +1872,7 @@ namespace UL10nForge.FontGuard
                     addGlyphs.Invoke(fontAsset, new object[] { ConvertArrayArg(glyphArr, gp) });
                 }
 
+                Type kerningType = FindType("TMPro.KerningTable");
                 if (kerningType != null)
                 {
                     object kt = Activator.CreateInstance(kerningType);
@@ -1238,13 +1881,13 @@ namespace UL10nForge.FontGuard
                     else SetPropOrField(fontAsset, tmpFontType, "m_kerningInfo", kt);
                 }
 
-                MethodInfo readDef = tmpFontType.GetMethod("ReadFontDefinition", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
-                if (readDef != null) readDef.Invoke(fontAsset, null);
-
-                DontDestroy(tex);
-                DontDestroy(mat);
-                DontDestroy(fontAsset);
-                return fontAsset;
+                InvokeReadFontDefinition(fontAsset);
+                return HasCjkGlyphs(fontAsset) || GetTmpGlyphCount(fontAsset) > 100;
+            }
+            catch (Exception ex)
+            {
+                SafeWarn("Layer 4 Legacy SDF build failed: " + UnwrapEx(ex));
+                return false;
             }
         }
 
@@ -1254,12 +1897,13 @@ namespace UL10nForge.FontGuard
             {
                 Type tmpTextType = FindType("TMPro.TMP_Text");
                 if (tmpTextType == null) return;
-                MethodInfo fmu = tmpTextType.GetMethod("ForceMeshUpdate", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
-                if (fmu == null)
-                {
-                    fmu = tmpTextType.GetMethod("ForceMeshUpdate", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(bool) }, null);
-                }
-                if (fmu == null) return;
+
+                MethodInfo fmu2 = tmpTextType.GetMethod("ForceMeshUpdate", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(bool), typeof(bool) }, null);
+                MethodInfo fmu1 = fmu2 == null ? tmpTextType.GetMethod("ForceMeshUpdate", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(bool) }, null) : null;
+                MethodInfo fmu0 = (fmu2 == null && fmu1 == null) ? tmpTextType.GetMethod("ForceMeshUpdate", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null) : null;
+                MethodInfo setDirty = tmpTextType.GetMethod("SetAllDirty", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                if (fmu2 == null && fmu1 == null && fmu0 == null && setDirty == null) return;
+
                 List<object> texts = FindSceneObjects(tmpTextType);
                 int maxRefresh = texts.Count > 512 ? 512 : texts.Count;
                 for (int i = 0; i < maxRefresh; i++)
@@ -1268,8 +1912,10 @@ namespace UL10nForge.FontGuard
                     if (IsUnityNull(t)) continue;
                     try
                     {
-                        if (fmu.GetParameters().Length == 0) fmu.Invoke(t, null);
-                        else fmu.Invoke(t, new object[] { false });
+                        if (fmu2 != null) fmu2.Invoke(t, new object[] { false, true });
+                        else if (fmu1 != null) fmu1.Invoke(t, new object[] { false });
+                        else if (fmu0 != null) fmu0.Invoke(t, null);
+                        else if (setDirty != null) setDirty.Invoke(t, null);
                     }
                     catch
                     {
@@ -1289,9 +1935,9 @@ namespace UL10nForge.FontGuard
             Type faType = FindType("UnityEngine.TextCore.Text.FontAsset");
             if (tsType == null || faType == null) return;
 
-            if (!_uiToolkitAttempted)
+            if (!_uiToolkitSucceeded && _uiToolkitAttempts < 4)
             {
-                _uiToolkitAttempted = true;
+                _uiToolkitAttempts++;
                 Type fontType = FindType("UnityEngine.Font");
                 string ttfPath = _config.ResolvePath(_config.FontTtf);
                 if (!string.IsNullOrEmpty(ttfPath) && File.Exists(ttfPath))
@@ -1308,6 +1954,7 @@ namespace UL10nForge.FontGuard
                 }
                 if (!IsUnityNull(_managedUiToolkitFont))
                 {
+                    _uiToolkitSucceeded = true;
                     SafeInfo("UI Toolkit dynamic fallback font ready.");
                 }
             }
@@ -1325,16 +1972,22 @@ namespace UL10nForge.FontGuard
 
         private static object CreateDynamicTextCoreFont(Type faType, Type fontType, string filePath)
         {
-            if (faType == null || fontType == null || string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return null;
+            if (faType == null || string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return null;
             try
             {
+                object direct = InvokeCreateFontAssetWithFilePath(faType, filePath);
+                if (!IsUnityNull(direct))
+                {
+                    SetPropOrField(direct, direct.GetType(), "isMultiAtlasTexturesEnabled", true);
+                    DontDestroy(direct);
+                    return direct;
+                }
+                if (fontType == null) return null;
                 ConstructorInfo ctor = fontType.GetConstructor(new Type[] { typeof(string) });
                 if (ctor == null) return null;
                 object src = ctor.Invoke(new object[] { filePath });
                 if (IsUnityNull(src)) return null;
-                MethodInfo m = faType.GetMethod("CreateFontAsset", BindingFlags.Public | BindingFlags.Static, null, new Type[] { fontType }, null);
-                if (m == null) return null;
-                object fa = m.Invoke(null, new object[] { src });
+                object fa = InvokeCreateFontAssetWithFont(faType, fontType, src);
                 if (IsUnityNull(fa)) return null;
                 SetPropOrField(fa, fa.GetType(), "isMultiAtlasTexturesEnabled", true);
                 DontDestroy(src);
@@ -1356,7 +2009,6 @@ namespace UL10nForge.FontGuard
             MethodInfo hasCharMi = fontType.GetMethod("HasCharacter", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(char) }, null);
             if (hasCharMi == null) return;
 
-            // 1. 3D UnityEngine.TextMesh (XUnity ChangeFont never swaps TextMesh.font!)
             Type tmType = FindType("UnityEngine.TextMesh");
             if (tmType != null)
             {
@@ -1384,7 +2036,6 @@ namespace UL10nForge.FontGuard
                     object oldMat = !IsUnityNull(curFont) ? GetPropOrField(curFont, fontType, "material") : null;
                     object newMat = GetPropOrField(osFont, fontType, "material");
                     SetPropOrField(tm, tmType, "font", osFont);
-                    // Must also swap MeshRenderer.sharedMaterial so 3D TextMesh samples the new OS font texture!
                     if (mrType != null && !IsUnityNull(newMat))
                     {
                         try
@@ -1423,7 +2074,6 @@ namespace UL10nForge.FontGuard
                 }
             }
 
-            // 2. UGUI UnityEngine.UI.Text safety net (catches pre-translated / custom bitmap fonts skipped by XUnity)
             Type uiTextType = FindType("UnityEngine.UI.Text");
             if (uiTextType != null)
             {
@@ -1453,7 +2103,6 @@ namespace UL10nForge.FontGuard
                 }
             }
 
-            // 3. NGUI UILabel safety net (only when using dynamic trueTypeFont)
             Type uiLabelType = FindType("UILabel");
             if (uiLabelType != null)
             {

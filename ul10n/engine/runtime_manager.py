@@ -471,8 +471,11 @@ class LlamaRuntimeManager:
 
         flags = 0
         if sys.platform == "win32":
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
-                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            # BELOW_NORMAL_PRIORITY_CLASS (0x4000) prevents local LLM inference from stealing CPU/GPU frames from the game
+            flags = (
+                getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
             )
         with log_path.open("a", encoding="utf-8", errors="replace") as log_fh:
             proc = subprocess.Popen(

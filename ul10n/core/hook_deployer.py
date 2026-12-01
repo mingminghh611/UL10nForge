@@ -128,8 +128,10 @@ def _build_xuat_config(
     source_lang: str = "auto",
     offline_only: bool = False,
     is_il2cpp: bool = False,
+    enable_ngui: bool | None = None,
+    enable_fairygui: bool | None = None,
 ) -> str:
-    """Build AutoTranslatorConfig.ini tuned for maximum stability on Mono and IL2CPP."""
+    """Build AutoTranslatorConfig.ini tuned for maximum stability and zero frame stutter on Mono and IL2CPP."""
     lang = "zh" if target_lang.lower().startswith("zh") else target_lang
     from_lang = _normalize_from_lang(source_lang)
     endpoint_line = "Endpoint=" if offline_only else "Endpoint=CustomTranslate"
@@ -144,8 +146,10 @@ def _build_xuat_config(
         )
     )
     # On stripped IL2CPP games, probing stripped UI modules (TextMesh/UIElements/NGUI/FairyGUI)
-    # triggers Il2CppInterop resolution errors; keep only the rock-solid UGUI + TextMeshPro core.
+    # triggers Il2CppInterop resolution errors; on Mono, trim unused NGUI/FairyGUI hooks to reduce CPU overhead.
     extra_fw = "False" if is_il2cpp else "True"
+    ngui_fw = "False" if is_il2cpp else ("True" if (enable_ngui is None or enable_ngui) else "False")
+    fairy_fw = "False" if is_il2cpp else ("True" if (enable_fairygui is None or enable_fairygui) else "False")
     return (
         "[Service]\n"
         f"{endpoint_line}\n"
@@ -162,10 +166,10 @@ def _build_xuat_config(
         "[TextFrameworks]\n"
         "EnableUGUI=True\n"
         f"EnableUIElements={extra_fw}\n"
-        f"EnableNGUI={extra_fw}\n"
+        f"EnableNGUI={ngui_fw}\n"
         "EnableTextMeshPro=True\n"
         f"EnableTextMesh={extra_fw}\n"
-        f"EnableFairyGUI={extra_fw}\n"
+        f"EnableFairyGUI={fairy_fw}\n"
         "EnableIMGUI=False\n"
         "\n"
         "[Behaviour]\n"
@@ -249,16 +253,19 @@ def _build_fontguard_ini(
     font_ttf_rel: str,
     os_font_name: str,
     legacy_sdf_rel: str,
+    fallback_bundle_rel: str = "",
     is_il2cpp: bool = False,
 ) -> str:
+    _ = is_il2cpp
     return (
         "[FontGuard]\n"
         f"FontTtf={font_ttf_rel}\n"
         f"OsFont={os_font_name}\n"
+        f"FallbackBundle={fallback_bundle_rel}\n"
         f"LegacySdf={legacy_sdf_rel}\n"
         "EnableDynamicTmp=True\n"
         "EnableLegacySdf=True\n"
-        f"EnableUiToolkit={'False' if is_il2cpp else 'True'}\n"
+        "EnableUiToolkit=True\n"
         "EnableLegacyTextFix=True\n"
     )
 
@@ -303,20 +310,20 @@ def _sync_fonts_and_guard(
 
     bundle_name = ""
     fallback_tmp_rel = ""
+    fallback_bundle_rel = ""
     use_u6_os = _should_prefer_unity6_os_fallback(profile)
     src_mtime = bundle_src.stat().st_mtime if (bundle_src is not None and bundle_src.is_file()) else 0.0
     cur_stamp = font_stamp_signature(
         font_id=font_opt.id,
-        bundle_name=bundle_src.name if (bundle_src is not None and not use_u6_os) else "",
+        bundle_name=bundle_src.name if (bundle_src is not None and bundle_src.is_file()) else "",
         tmp_schema=profile.tmp_schema,
         tmp_assembly=profile.tmp_assembly,
         src_mtime=src_mtime,
     )
 
-    if use_u6_os:
-        # Native TMP 4.0 / Unity 6 dynamic OS fallback for XUAT; FontGuard prepends chosen .ttf at index 0
-        fallback_tmp_rel = override_ugui_font
-    elif bundle_src is not None and bundle_src.is_file():
+    # Always place the best matching pre-baked SDF AssetBundle on disk (including u2022 for Unity 6000.0-6000.2)
+    # so FontGuard Layer 3 always has a direct AssetBundle backup even if dynamic CreateFontAsset is stripped!
+    if bundle_src is not None and bundle_src.is_file():
         bundle_name = bundle_src.name
         bundle_dst = paths["font_dir"] / bundle_name
         existed = bundle_dst.exists()
@@ -326,9 +333,15 @@ def _sync_fonts_and_guard(
         written.append(rel)
         if not existed:
             created.append(rel)
-        fallback_tmp_rel = rel.replace("/", "\\")
+        fallback_bundle_rel = rel.replace("/", "\\")
 
-    # Always ensure user's chosen .ttf is present in game's Fonts dir (used by FontGuard dynamic TMP!)
+    if use_u6_os:
+        # Native TMP 4.0 / Unity 6 dynamic OS fallback for XUAT; FontGuard layers 2/3/4 guarantee zero tofu
+        fallback_tmp_rel = override_ugui_font
+    else:
+        fallback_tmp_rel = fallback_bundle_rel
+
+    # Always ensure user's chosen .ttf is present in game's Fonts dir (used by FontGuard Layer 2 dynamic TMP!)
     ttf_rel = ""
     ttf_src = font_opt.preview_ttf_path
     if ttf_src is not None and ttf_src.is_file():
@@ -342,29 +355,25 @@ def _sync_fonts_and_guard(
             created.append(rel_ttf)
         ttf_rel = rel_ttf.replace("/", "\\")
 
-    # Export engine-version-agnostic legacy SDF pack for Unity < 2019.1 or TMP 1.0–1.3 games
+    # Always export the engine-version-agnostic SDF pack (`ul10n_legacy_sdf.dat`, cached via stamp)
+    # so FontGuard Layer 4 can build a native Legacy 1.x OR Modern 1.1.0 TMP_FontAsset in memory
+    # even when BOTH CreateFontAsset AND AssetBundle loading fail!
     legacy_sdf_rel = ""
-    need_legacy_pack = (
-        profile.tmp_schema == "legacy_1x"
-        or (profile.unity_tuple is not None and profile.unity_tuple < (2019, 1, 0))
-        or (not fallback_tmp_rel)
-    )
-    if need_legacy_pack:
-        sdf_src, _ = resolve_sdf_source_bundle(app_root, font_opt.id)
-        if sdf_src is not None and sdf_src.is_file():
-            legacy_dst = paths["font_dir"] / "ul10n_legacy_sdf.dat"
-            existed = legacy_dst.exists()
-            if (not existed) or (prev_stamp != cur_stamp):
-                if export_legacy_sdf_pack(sdf_src, legacy_dst):
-                    rel_sdf = legacy_dst.relative_to(game_dir).as_posix()
-                    written.append(rel_sdf)
-                    if not existed:
-                        created.append(rel_sdf)
-                    legacy_sdf_rel = rel_sdf.replace("/", "\\")
-            elif legacy_dst.is_file():
+    sdf_src, _ = resolve_sdf_source_bundle(app_root, font_opt.id)
+    if sdf_src is not None and sdf_src.is_file():
+        legacy_dst = paths["font_dir"] / "ul10n_legacy_sdf.dat"
+        existed = legacy_dst.exists()
+        if (not existed) or (prev_stamp != cur_stamp):
+            if export_legacy_sdf_pack(sdf_src, legacy_dst):
                 rel_sdf = legacy_dst.relative_to(game_dir).as_posix()
                 written.append(rel_sdf)
+                if not existed:
+                    created.append(rel_sdf)
                 legacy_sdf_rel = rel_sdf.replace("/", "\\")
+        elif legacy_dst.is_file():
+            rel_sdf = legacy_dst.relative_to(game_dir).as_posix()
+            written.append(rel_sdf)
+            legacy_sdf_rel = rel_sdf.replace("/", "\\")
 
     # Write stamp file so repeated refresh_hook_config calls stay <2ms
     stamp_existed = stamp_path.exists()
@@ -398,6 +407,7 @@ def _sync_fonts_and_guard(
                 font_ttf_rel=ttf_rel,
                 os_font_name=override_ugui_font,
                 legacy_sdf_rel=legacy_sdf_rel,
+                fallback_bundle_rel=fallback_bundle_rel,
                 is_il2cpp=(runtime_type == "il2cpp"),
             ),
             encoding="utf-8",
@@ -407,7 +417,7 @@ def _sync_fonts_and_guard(
         if not fg_ini_existed:
             created.append(fg_ini_rel)
 
-    return fallback_tmp_rel, override_ugui_font, bundle_name, written, created
+    return fallback_tmp_rel, override_ugui_font, bundle_name, written, created, profile
 
 
 def get_xuat_paths(game_dir: str | Path, loader: str = "bepinex") -> dict[str, Path]:
@@ -486,7 +496,7 @@ def deploy_hook(
     paths["font_dir"].mkdir(parents=True, exist_ok=True)
     paths["config"].parent.mkdir(parents=True, exist_ok=True)
 
-    fallback_tmp_rel, override_ugui_font, bundle_name, w_fonts, c_fonts = _sync_fonts_and_guard(
+    fallback_tmp_rel, override_ugui_font, bundle_name, w_fonts, c_fonts, font_profile = _sync_fonts_and_guard(
         game_dir,
         game_info,
         app_root=app_root,
@@ -542,6 +552,8 @@ def deploy_hook(
         target_lang=target_lang,
         source_lang=source_lang,
         is_il2cpp=(runtime_type == "il2cpp"),
+        enable_ngui=font_profile.has_ngui,
+        enable_fairygui=font_profile.has_fairygui,
     )
     cfg_existed = paths["config"].exists()
     paths["config"].write_text(cfg_text, encoding="utf-8", newline="\n")
@@ -607,7 +619,7 @@ def refresh_hook_config(
         paths["auto_file"].write_text("", encoding="utf-8", newline="\n")
 
     runtime_type = game_info.runtime_type if game_info.runtime_type in ("mono", "il2cpp") else "mono"
-    fallback_tmp_rel, override_ugui_font, _bundle_name, _w_f, _c_f = _sync_fonts_and_guard(
+    fallback_tmp_rel, override_ugui_font, _bundle_name, _w_f, _c_f, font_profile = _sync_fonts_and_guard(
         game_dir,
         game_info,
         app_root=app_root,
@@ -646,6 +658,8 @@ def refresh_hook_config(
         target_lang=target_lang,
         source_lang=source_lang,
         is_il2cpp=(runtime_type == "il2cpp"),
+        enable_ngui=font_profile.has_ngui,
+        enable_fairygui=font_profile.has_fairygui,
     )
     paths["config"].write_text(cfg_text, encoding="utf-8", newline="\n")
 
@@ -805,16 +819,17 @@ def build_standalone_patch_zip(
                     added.add(rel)
 
         fallback_tmp_rel = ""
+        fallback_bundle_rel = ""
         use_u6_os = _should_prefer_unity6_os_fallback(profile)
-        if use_u6_os:
-            fallback_tmp_rel = override_ugui_font
-        elif bundle_name and bundle_src is not None and bundle_src.is_file():
+        if bundle_name and bundle_src is not None and bundle_src.is_file():
             staged_bundle = stage / bundle_name
             ensure_dual_schema_bundle(bundle_src, staged_bundle, target_assembly=profile.tmp_assembly)
             rel = f"{font_prefix}/{bundle_name}"
             out_zf.write(staged_bundle, arcname=rel)
             added.add(rel)
-            fallback_tmp_rel = rel.replace("/", "\\")
+            fallback_bundle_rel = rel.replace("/", "\\")
+
+        fallback_tmp_rel = override_ugui_font if use_u6_os else fallback_bundle_rel
 
         ttf_rel = ""
         if ttf_src is not None and ttf_src.is_file():
@@ -824,20 +839,14 @@ def build_standalone_patch_zip(
             ttf_rel = rel.replace("/", "\\")
 
         legacy_sdf_rel = ""
-        need_legacy_pack = (
-            profile.tmp_schema == "legacy_1x"
-            or (profile.unity_tuple is not None and profile.unity_tuple < (2019, 1, 0))
-            or (not fallback_tmp_rel)
-        )
-        if need_legacy_pack:
-            sdf_src, _ = resolve_sdf_source_bundle(app_root, font_opt.id)
-            if sdf_src is not None and sdf_src.is_file():
-                staged_sdf = stage / "ul10n_legacy_sdf.dat"
-                if export_legacy_sdf_pack(sdf_src, staged_sdf):
-                    rel_sdf = f"{font_prefix}/ul10n_legacy_sdf.dat"
-                    out_zf.write(staged_sdf, arcname=rel_sdf)
-                    added.add(rel_sdf)
-                    legacy_sdf_rel = rel_sdf.replace("/", "\\")
+        sdf_src, _ = resolve_sdf_source_bundle(app_root, font_opt.id)
+        if sdf_src is not None and sdf_src.is_file():
+            staged_sdf = stage / "ul10n_legacy_sdf.dat"
+            if export_legacy_sdf_pack(sdf_src, staged_sdf):
+                rel_sdf = f"{font_prefix}/ul10n_legacy_sdf.dat"
+                out_zf.write(staged_sdf, arcname=rel_sdf)
+                added.add(rel_sdf)
+                legacy_sdf_rel = rel_sdf.replace("/", "\\")
 
         fg_src, fg_rel = _resolve_fontguard_dll(app_root, chosen_loader, runtime_type)
         if fg_src is not None and fg_src.is_file():
@@ -850,6 +859,7 @@ def build_standalone_patch_zip(
                     font_ttf_rel=ttf_rel,
                     os_font_name=override_ugui_font,
                     legacy_sdf_rel=legacy_sdf_rel,
+                    fallback_bundle_rel=fallback_bundle_rel,
                     is_il2cpp=(runtime_type == "il2cpp"),
                 ).encode("utf-8"),
             )
@@ -873,6 +883,8 @@ def build_standalone_patch_zip(
             source_lang=source_lang,
             offline_only=True,
             is_il2cpp=(runtime_type == "il2cpp"),
+            enable_ngui=profile.has_ngui,
+            enable_fairygui=profile.has_fairygui,
         )
         out_zf.writestr(cfg_rel, cfg_text.encode("utf-8"))
         out_zf.writestr(f"{tr_prefix}/00_UL10nForge.txt", curated_dict_text.encode("utf-8"))

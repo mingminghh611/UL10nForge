@@ -822,6 +822,8 @@ class InGameOverlayHUD:
 
         search_var.trace_add("write", _on_search_change)
 
+        last_live_refresh = {"ts": 0.0, "pending": False}
+
         def _drain_commands() -> None:
             need_refresh = False
             while True:
@@ -859,10 +861,17 @@ class InGameOverlayHUD:
                     else:
                         _set_status(f"重译失败：{note}", danger)
             if need_refresh:
-                _refresh_list(keep_selection=True)
-            root.after(85, _drain_commands)
+                last_live_refresh["pending"] = True
+            if self._visible and last_live_refresh["pending"]:
+                now = time.monotonic()
+                if (now - last_live_refresh["ts"]) >= 0.45:
+                    last_live_refresh["ts"] = now
+                    last_live_refresh["pending"] = False
+                    _refresh_list(keep_selection=True)
+            # Slow idle poll when hidden (250ms) so background overlay uses virtually zero CPU during gameplay
+            root.after(120 if self._visible else 250, _drain_commands)
 
-        root.after(85, _drain_commands)
+        root.after(200, _drain_commands)
         try:
             root.mainloop()
         except Exception:

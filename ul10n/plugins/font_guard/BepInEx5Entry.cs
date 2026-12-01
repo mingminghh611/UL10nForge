@@ -5,13 +5,13 @@ using BepInEx;
 
 namespace UL10nForge.FontGuard
 {
-    [BepInPlugin("com.ul10nforge.fontguard", "UL10nForge FontGuard", "1.0.1")]
+    [BepInPlugin("com.ul10nforge.fontguard", "UL10nForge FontGuard", "1.0.3")]
     [BepInDependency("gravydevsupreme.xunity.autotranslator", BepInDependency.DependencyFlags.SoftDependency)]
     public sealed class FontGuardMonoPlugin : BaseUnityPlugin
     {
-        private bool _ranInitial;
-        private int _framesWaited;
-        private int _periodicChecks;
+        private static readonly double[] StartupDelaysSec = new double[] { 0.5, 2.2, 5.5 };
+        private bool _startupDone;
+        private int _stepIndex;
         private DateTime _nextCheckUtc = DateTime.MinValue;
 
         private void Start()
@@ -26,35 +26,30 @@ namespace UL10nForge.FontGuard
                     delegate(string msg) { Logger.LogWarning(msg); }
                 );
                 FontGuardCore.RunGuardPass(true);
-                _ranInitial = true;
-                _nextCheckUtc = DateTime.UtcNow.AddSeconds(2.0);
                 HookSceneLoaded();
+                _stepIndex = 0;
+                _nextCheckUtc = DateTime.UtcNow.AddSeconds(StartupDelaysSec[0]);
             }
             catch (Exception ex)
             {
                 Logger.LogWarning("[UL10nForge.FontGuard] Start skipped: " + ex.Message);
+                _startupDone = true;
             }
         }
 
         private void Update()
         {
-            if (!_ranInitial)
+            if (_startupDone || DateTime.UtcNow < _nextCheckUtc) return;
+
+            FontGuardCore.RunGuardPass(!FontGuardCore.IsTmpHealthy);
+            _stepIndex++;
+            if (_stepIndex >= StartupDelaysSec.Length)
             {
-                _framesWaited++;
-                if (_framesWaited >= 5)
-                {
-                    _ranInitial = true;
-                    FontGuardCore.RunGuardPass(true);
-                    _nextCheckUtc = DateTime.UtcNow.AddSeconds(2.0);
-                }
+                _startupDone = true;
+                FontGuardCore.DisableUnityBehaviour(this);
                 return;
             }
-            if (_periodicChecks < 3 && DateTime.UtcNow >= _nextCheckUtc)
-            {
-                _periodicChecks++;
-                _nextCheckUtc = DateTime.UtcNow.AddSeconds(3.0);
-                FontGuardCore.RunGuardPass(false);
-            }
+            _nextCheckUtc = DateTime.UtcNow.AddSeconds(StartupDelaysSec[_stepIndex]);
         }
 
         private void HookSceneLoaded()

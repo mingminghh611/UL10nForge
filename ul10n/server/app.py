@@ -380,7 +380,7 @@ def create_app(
                 text, exact_term, status=STATUS_TRANSLATED, source="xuat_live", quality_note=""
             )
             svc.put_cached_entry(pid, entry)
-            svc.schedule_xuat_sync(pid)
+            svc.mark_live_dirty(pid)
             svc.bus.publish(
                 "live_entry",
                 {"project_id": pid, "entry": entry.to_dict(), "stats": store.stats(), "from_cache": True},
@@ -394,7 +394,7 @@ def create_app(
                 text, builtin, status=STATUS_TRANSLATED, source="xuat_live", quality_note=""
             )
             svc.put_cached_entry(pid, entry)
-            svc.schedule_xuat_sync(pid)
+            svc.mark_live_dirty(pid)
             svc.bus.publish(
                 "live_entry",
                 {"project_id": pid, "entry": entry.to_dict(), "stats": store.stats(), "from_cache": True},
@@ -412,7 +412,7 @@ def create_app(
                         text, styled, status=STATUS_TRANSLATED, source="xuat_live", quality_note=""
                     )
                     svc.put_cached_entry(pid, entry)
-                    svc.schedule_xuat_sync(pid)
+                    svc.mark_live_dirty(pid)
                     svc.bus.publish(
                         "live_entry",
                         {"project_id": pid, "entry": entry.to_dict(), "stats": store.stats(), "from_cache": True},
@@ -493,7 +493,7 @@ def create_app(
                 svc.release_singleflight(sf_key, sf_evt)
 
         if outcome.ok and not outcome.from_cache:
-            svc.schedule_xuat_sync(pid)
+            svc.mark_live_dirty(pid)
         svc.bus.publish(
             "live_entry",
             {
@@ -570,7 +570,7 @@ def create_app(
                 for pos in miss_indices.get(oc.entry.original, ()):
                     resolved[pos] = tr_out
             if any_fresh:
-                svc.schedule_xuat_sync(pid)
+                svc.mark_live_dirty(pid)
             if outcomes:
                 svc.bus.publish(
                     "live_entry",

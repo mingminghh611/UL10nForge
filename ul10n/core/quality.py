@@ -155,7 +155,7 @@ def check_translation_quality(original: str, translation: str) -> QualityCheckRe
                 reasons.append(f"占位符缺失: {ph}")
                 break
 
-    # 2. Rich-text tag count & open/close pairing parity
+    # 2. Rich-text tag count, open/close pairing parity & exact attribute integrity (catches <color=黄色>)
     src_tags = extract_tags(src)
     if src_tags:
         tr_tags = extract_tags(tr)
@@ -166,6 +166,13 @@ def check_translation_quality(original: str, translation: str) -> QualityCheckRe
             tr_close = sum(1 for t in tr_tags if t.startswith("</"))
             if src_close > 0 and tr_close < src_close:
                 reasons.append("富文本闭合标签损坏")
+            else:
+                tr_tag_low = [t.casefold() for t in tr_tags]
+                for st in src_tags:
+                    st_low = st.casefold()
+                    if tr_tag_low.count(st_low) < sum(1 for x in src_tags if x.casefold() == st_low):
+                        reasons.append(f"富文本标签属性被篡改: {st}")
+                        break
 
     # 3. Untranslated echo check (for non-trivial Latin/Japanese/Korean/Cyrillic sentences)
     src_plain = _RICHTEXT_TAG_RE.sub("", _PLACEHOLDER_RE.sub("", src)).strip()
@@ -345,9 +352,9 @@ class GlossaryMatcher:
 
 
 def protect_inline_markup(text: str) -> tuple[str, list[tuple[str, str]], list[tuple[str, str]]]:
-    """Peel balanced outer wrapping tags and freeze self-closing TMP tags like `<sprite=0>`.
+    """Peel balanced outer wrapping tags and freeze ALL inline rich-text tags (e.g. `<color=yellow>`, `<sprite=0>`).
 
-    Keeps the text sent to small/fast models clean so tags never get dropped or corrupted.
+    Prevents LLMs from ever translating tag attributes like `<color=yellow>` -> `<color=黄色>` or dropping tags.
     """
     outer_tags: list[tuple[str, str]] = []
     core = text or ""
@@ -373,7 +380,7 @@ def protect_inline_markup(text: str) -> tuple[str, list[tuple[str, str]], list[t
         frozen_tokens.append((tok, match.group(0)))
         return tok
 
-    masked = _INLINE_SELF_TAG_RE.sub(_freeze, core)
+    masked = _RICHTEXT_TAG_RE.sub(_freeze, core)
     return masked, outer_tags, frozen_tokens
 
 

@@ -115,6 +115,9 @@ class GameFontProfile:
     supports_dynamic_tmp: bool = False
     supports_os_create_font: bool = False
     unity_tuple: tuple[int, int, int] | None = None
+    has_ngui: bool = True
+    has_fairygui: bool = True
+    has_ui_elements: bool = True
 
 
 def _scan_file_markers(path: Path, markers: tuple[bytes, ...], max_bytes: int = 80 * 1024 * 1024) -> set[bytes]:
@@ -180,15 +183,30 @@ def inspect_game_font_profile(
     found: set[bytes] = set()
     tmp_assembly = ""
 
+    has_ngui = True
+    has_fairygui = True
+    has_ui_elements = runtime_type != "il2cpp"
+
     if runtime_type == "il2cpp":
         meta_path = data_dir / "il2cpp_data" / "Metadata" / "global-metadata.dat"
         if meta_path.is_file():
             found = _scan_file_markers(meta_path, markers)
             if b"TMP_FontAsset" in found:
                 tmp_assembly = "Unity.TextMeshPro" if (ver and ver >= (2022, 0, 0)) else "Unity.TextMeshPro.dll"
+        has_ngui = False
+        has_fairygui = False
     else:
         managed = data_dir / "Managed"
         if managed.is_dir():
+            all_dll_names = {p.name.lower() for p in managed.iterdir() if p.is_file() and p.suffix.lower() == ".dll"}
+            # Only trim unused NGUI / FairyGUI hooks when a real Managed directory with Unity assemblies is present
+            if len(all_dll_names) >= 5:
+                has_ngui = any("ngui" in n for n in all_dll_names)
+                has_fairygui = any("fairygui" in n for n in all_dll_names)
+                if not has_ngui and (managed / "Assembly-CSharp.dll").is_file():
+                    ng_hits = _scan_file_markers(managed / "Assembly-CSharp.dll", (b"UILabel", b"FairyGUI"), max_bytes=24 * 1024 * 1024)
+                    has_ngui = b"UILabel" in ng_hits
+                    has_fairygui = has_fairygui or (b"FairyGUI" in ng_hits)
             tmp_dlls = sorted(
                 (p for p in managed.iterdir() if p.is_file() and p.suffix.lower() == ".dll" and ("textmeshpro" in p.name.lower() or p.name.lower() == "tmp.dll")),
                 key=lambda p: p.name.casefold(),
@@ -245,6 +263,9 @@ def inspect_game_font_profile(
         supports_dynamic_tmp=supports_dynamic_tmp,
         supports_os_create_font=supports_os_create_font,
         unity_tuple=ver,
+        has_ngui=has_ngui,
+        has_fairygui=has_fairygui,
+        has_ui_elements=has_ui_elements,
     )
 
 
@@ -620,7 +641,7 @@ def font_stamp_signature(
     """Stable short fingerprint so `refresh_hook_config` skips redundant bundle rebuilds (<1ms)."""
     raw = json.dumps(
         {
-            "v": 2,
+            "v": 3,
             "font_id": font_id,
             "bundle": bundle_name,
             "schema": tmp_schema,
