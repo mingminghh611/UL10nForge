@@ -5,8 +5,12 @@ in a manifest so uninstall restores the game directory to 100% original state.
 """
 from __future__ import annotations
 
+import ctypes
+import os
 import re
 import shutil
+import subprocess
+import sys
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -130,8 +134,9 @@ def _build_xuat_config(
     is_il2cpp: bool = False,
     enable_ngui: bool | None = None,
     enable_fairygui: bool | None = None,
+    enable_textmesh: bool = False,
 ) -> str:
-    """Build AutoTranslatorConfig.ini tuned for maximum stability and zero frame stutter on Mono and IL2CPP."""
+    """Build AutoTranslatorConfig.ini tuned for Galgame/VN capture, stability, and zero walking stutter."""
     lang = "zh" if target_lang.lower().startswith("zh") else target_lang
     from_lang = _normalize_from_lang(source_lang)
     endpoint_line = "Endpoint=" if offline_only else "Endpoint=CustomTranslate"
@@ -145,9 +150,12 @@ def _build_xuat_config(
             "DisableSpamChecks=True\n"
         )
     )
-    # On stripped IL2CPP games, probing stripped UI modules (TextMesh/UIElements/NGUI/FairyGUI)
-    # triggers Il2CppInterop resolution errors; on Mono, trim unused NGUI/FairyGUI hooks to reduce CPU overhead.
+    # On stripped IL2CPP games, probing stripped UI modules triggers Il2CppInterop resolution errors.
+    # CRITICAL PERF FIX: Keep EnableTextMesh=False by default (matching XUnity's own default), because
+    # EnableTextMesh=True installs a global Harmony hook on `GameObject.SetActive(bool)` that runs
+    # `GetComponentsInChildren(TextMesh)` on every object activation in the game (major walking stutter!).
     extra_fw = "False" if is_il2cpp else "True"
+    tm_fw = "True" if (enable_textmesh and not is_il2cpp) else "False"
     ngui_fw = "False" if is_il2cpp else ("True" if (enable_ngui is None or enable_ngui) else "False")
     fairy_fw = "False" if is_il2cpp else ("True" if (enable_fairygui is None or enable_fairygui) else "False")
     return (
@@ -168,12 +176,12 @@ def _build_xuat_config(
         f"EnableUIElements={extra_fw}\n"
         f"EnableNGUI={ngui_fw}\n"
         "EnableTextMeshPro=True\n"
-        f"EnableTextMesh={extra_fw}\n"
+        f"EnableTextMesh={tm_fw}\n"
         f"EnableFairyGUI={fairy_fw}\n"
         "EnableIMGUI=False\n"
         "\n"
         "[Behaviour]\n"
-        "MaxCharactersPerTranslation=500\n"
+        "MaxCharactersPerTranslation=1200\n"
         "IgnoreWhitespaceInDialogue=True\n"
         "IgnoreWhitespaceInNGUI=True\n"
         "MinDialogueChars=20\n"
@@ -188,16 +196,22 @@ def _build_xuat_config(
         "ResizeUILineSpacingScale=0.85\n"
         "ForceUIResizing=False\n"
         "HandleRichText=True\n"
+        "IgnoreVirtualTextSetterCallingRules=True\n"
         "EnableTextAssetRedirector=False\n"
         "EnableSafeMode=True\n"
         "EnableSilentMode=True\n"
         "EnableTranslationScoping=False\n"
         "DisableTextMeshProScrollInEffects=True\n"
         "TemplateAllNumberAway=True\n"
+        "CacheRegexLookups=True\n"
+        "CacheRegexPatternResults=True\n"
+        "CacheWhitespaceDifferences=True\n"
+        "CacheParsedTranslations=True\n"
         "ReloadTranslationsOnFileChange=True\n"
         "\n"
         "[Texture]\n"
         "EnableTextureTranslation=False\n"
+        "EnableTextureScanOnSceneLoad=False\n"
         "EnableSpriteRendererHooking=False\n"
         "EnableSpriteHooking=False\n"
         "\n"
@@ -458,6 +472,19 @@ def deploy_hook(
     game_dir = Path(game_info.game_dir).resolve()
     if not game_dir.is_dir():
         raise FileNotFoundError(f"游戏目录不存在：{game_dir}")
+    has_unity_evidence = bool(
+        game_info.is_unity
+        or game_info.data_dir
+        or game_info.runtime_type in ("mono", "il2cpp")
+        or (game_dir / "UnityPlayer.dll").is_file()
+        or any(p.is_dir() and p.name.endswith("_Data") for p in game_dir.iterdir())
+    )
+    if not has_unity_evidence:
+        hint = f"（识别为 {game_info.engine_hint}）" if game_info.engine_hint else ""
+        raise ValueError(
+            f"当前目录不是 Unity 引擎游戏{hint}：未找到 UnityPlayer.dll 或 *_Data 目录。"
+            "UL10nForge 仅支持 Unity 引擎游戏，已阻止无效注入。"
+        )
 
     chosen_loader = (loader or game_info.recommended_loader or "bepinex").lower()
     runtime_type = game_info.runtime_type if game_info.runtime_type in ("mono", "il2cpp") else "mono"
@@ -895,10 +922,235 @@ def build_standalone_patch_zip(
             f"由 UL10nForge 自动生成（无损插件模式，不修改游戏原文件）\n\n"
             "【安装方法】\n"
             "1. 将压缩包内所有文件解压到游戏根目录（与游戏主程序 .exe 同级）。\n"
-            "2. 直接启动游戏即可体验中文，无需联网，无需安装其他软件。\n\n"
+            "2. 请确保游戏所在文件夹路径为纯英文（不含日文假名/特殊字符，避免 Unity Mono 钩子异常）。\n"
+            "3. 直接启动游戏即可体验中文，无需联网，无需安装其他软件。\n\n"
             "【卸载方法】\n"
             f"删除 {base_prefix} 文件夹及 winhttp.dll / doorstop_config.ini（或 version.dll / dobby.dll）即可完全还原。\n"
         )
         out_zf.writestr("安装说明.txt", readme.encode("utf-8"))
 
     return buf.getvalue()
+
+
+# ── Pure-ASCII Launch Bridge (Fixes Unity Mono HarmonyX Non-ASCII Crash) & Health Diagnostics ──
+
+
+def has_non_ascii_path(path: str | Path) -> bool:
+    """Return True if the path string contains any non-ASCII character (e.g. Japanese kana or CJK)."""
+    return not str(path).isascii()
+
+
+def _try_windows_short_path(path: Path) -> Path | None:
+    """Fallback to Windows 8.3 short path when NTFS 8.3 naming is enabled and yields pure ASCII."""
+    if sys.platform != "win32":
+        return None
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        n = ctypes.windll.kernel32.GetShortPathNameW(str(path), buf, len(buf))
+        if 0 < n < len(buf):
+            cand = Path(buf.value)
+            if cand.is_dir() and str(cand).isascii():
+                return cand
+    except Exception:
+        pass
+    return None
+
+
+def ensure_ascii_launch_dir(
+    game_dir: str | Path,
+    project_id: str,
+    *,
+    junction_roots: tuple[Path, ...] | None = None,
+) -> tuple[Path, bool, str]:
+    """Guarantee a pure-ASCII launch directory for Unity games stored under non-ASCII paths.
+
+    Unity Mono (`MonoBleedingEdge`, especially Unity 6000.x on GBK/CP936 Windows) throws
+    `ExecutionEngineException: Illegal byte sequence` inside `RuntimeAssembly.get_code_base()`
+    when the game directory contains Japanese kana or non-ANSI characters, breaking ALL HarmonyX
+    hooks silently. Creating a zero-copy, zero-admin NTFS Directory Junction at a pure-ASCII
+    path fixes `Assembly.CodeBase` at the OS level with zero file duplication.
+
+    Returns `(launch_dir, used_ascii_bridge, note)`.
+    """
+    real_dir = Path(game_dir).resolve()
+    if not has_non_ascii_path(real_dir) or sys.platform != "win32":
+        return real_dir, False, ""
+
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "", project_id or "")[:24] or "game"
+    if junction_roots is None:
+        roots: list[Path] = []
+        prog_data = os.environ.get("ProgramData") or r"C:\ProgramData"
+        if prog_data.isascii():
+            roots.append(Path(prog_data) / "UL10nForge" / "run")
+        drive = real_dir.drive
+        if drive and drive.isascii():
+            roots.append(Path(f"{drive}\\") / "UL10nForge_Run")
+        public_dir = os.environ.get("PUBLIC") or r"C:\Users\Public"
+        if public_dir.isascii():
+            roots.append(Path(public_dir) / "UL10nForge_Run")
+    else:
+        roots = [Path(r) for r in junction_roots]
+
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    for base in roots:
+        if not str(base).isascii():
+            continue
+        junc = base / safe_id
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+            if junc.exists() or junc.is_symlink():
+                try:
+                    if junc.resolve() == real_dir:
+                        return junc, True, f"已通过纯英文通道启动（{junc}）"
+                except OSError:
+                    pass
+                # Safe junction-only removal (`rmdir` removes ONLY the reparse point, NEVER target files)
+                subprocess.run(
+                    ["cmd", "/c", "rmdir", str(junc)],
+                    capture_output=True,
+                    creationflags=flags,
+                    timeout=5.0,
+                )
+            res = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(junc), str(real_dir)],
+                capture_output=True,
+                creationflags=flags,
+                timeout=5.0,
+            )
+            if res.returncode == 0 and junc.is_dir() and str(junc).isascii():
+                return junc, True, f"已自动创建纯英文启动通道（{junc}）以规避 Mono 路径钩子崩溃"
+        except Exception:
+            continue
+
+    short_dir = _try_windows_short_path(real_dir)
+    if short_dir is not None:
+        return short_dir, True, f"已使用系统短路径启动（{short_dir}）"
+
+    return real_dir, False, "未能创建纯英文启动通道，建议将游戏目录重命名为纯英文"
+
+
+def inspect_hook_diagnostics(
+    game_dir: str | Path,
+    *,
+    loader: str = "bepinex",
+    is_unity: bool = True,
+    engine_hint: str = "",
+    runtime_type: str = "mono",
+    executable: str = "",
+) -> dict[str, Any]:
+    """Read-only runtime & environment health diagnostics for a game project."""
+    root = Path(game_dir)
+    issues: list[dict[str, str]] = []
+
+    if not root.is_dir():
+        issues.append({
+            "code": "dir_missing",
+            "severity": "error",
+            "title": "游戏目录不存在",
+            "detail": f"找不到目录：{root}",
+        })
+        return {"healthy": False, "issues": issues, "non_ascii_path": has_non_ascii_path(root), "log_checked": False}
+
+    if not is_unity:
+        hint = engine_hint or "非 Unity 引擎"
+        issues.append({
+            "code": "not_unity",
+            "severity": "error",
+            "title": f"不支持的游戏引擎（{hint}）",
+            "detail": "未检测到 UnityPlayer.dll 或 *_Data 目录。UL10nForge 仅支持 Unity 引擎游戏，静态提取与实时翻译插件无法在该引擎生效。",
+        })
+        return {"healthy": False, "issues": issues, "non_ascii_path": has_non_ascii_path(root), "log_checked": False}
+
+    non_ascii_dir = has_non_ascii_path(root)
+    exe_name = Path(executable).name if executable else ""
+    non_ascii_exe = bool(exe_name and not exe_name.isascii())
+
+    if non_ascii_exe:
+        issues.append({
+            "code": "non_ascii_exe",
+            "severity": "warn",
+            "title": "游戏主程序文件名含非英文字符",
+            "detail": f"主程序 {exe_name} 包含非英文字符，部分 Unity Mono 版本会导致实时翻译钩子失效；建议优先点击本工具「启动游戏」测试。",
+        })
+    elif non_ascii_dir:
+        issues.append({
+            "code": "non_ascii_path",
+            "severity": "info",
+            "title": "游戏目录含非英文/日文字符（启动时已自动兼容）",
+            "detail": "请务必点击 UL10nForge 的「启动游戏」按钮（将自动通过纯英文通道启动，彻底避免 Mono/HarmonyX 钩子崩溃）；切勿直接双击目录内 exe。",
+        })
+
+    # Inspect loader log (read-only tail) for real runtime failures
+    log_path = (
+        root / "MelonLoader" / "Latest.log"
+        if (loader or "bepinex").lower() == "melonloader"
+        else root / "BepInEx" / "LogOutput.log"
+    )
+    log_checked = False
+    if log_path.is_file():
+        log_checked = True
+        try:
+            raw = log_path.read_bytes()
+            if len(raw) > 256 * 1024:
+                raw = raw[-256 * 1024 :]
+            log_text = raw.decode("utf-8", errors="ignore")
+        except OSError:
+            log_text = ""
+
+        if "Illegal byte sequence" in log_text or "RuntimeAssembly.get_code_base" in log_text:
+            issues.append({
+                "code": "harmony_non_ascii_crash",
+                "severity": "error",
+                "title": "上次运行时 HarmonyX 实时钩子因路径编码全部失效",
+                "detail": "BepInEx 日志记录了 Illegal byte sequence (get_code_base) 异常，导致所有实时翻译钩子挂载失败。请通过 UL10nForge 点击「启动游戏」（自动启用纯英文通道），或将游戏目录移至纯英文路径。",
+            })
+        else:
+            patch_fails = len(re.findall(r"(?:Failed to patch|An error occurred while patching)", log_text))
+            if patch_fails >= 3:
+                issues.append({
+                    "code": "harmony_patch_failures",
+                    "severity": "error",
+                    "title": f"检测到 {patch_fails} 处实时翻译钩子挂载失败",
+                    "detail": f"请检查 {log_path.name} 中的 HarmonyX 报错；若为 IL2CPP 游戏可尝试切换 MelonLoader，若目录含非英文字符请通过本工具「启动游戏」。",
+                })
+
+        if "SPAM DETECTED" in log_text or "Shutting down plugin" in log_text:
+            issues.append({
+                "code": "xuat_spam_shutdown",
+                "severity": "error",
+                "title": "XUnity 自动翻译上次因高频刷新被安全熔断",
+                "detail": "日志检测到 SPAM DETECTED，游戏内逐字动画或高频 UI 触发了熔断保护。重新点击「启动游戏」将应用最新的抗熔断与高性能缓存配置。",
+            })
+
+        if "Shutting down translator endpoint" in log_text or "HasFailedDueToConsecutiveErrors" in log_text:
+            issues.append({
+                "code": "endpoint_errors",
+                "severity": "warn",
+                "title": "实时翻译接口曾连续报错",
+                "detail": "请检查翻译引擎是否已就绪，若使用云端 API 请在设置页点击「测试连通」确认 Key 与网络正常。",
+            })
+
+    # Also check deployed AutoTranslatorConfig.ini for stale FromLanguage=en on Japanese-named folder
+    cfg_path = get_xuat_paths(root, loader)["config"]
+    if cfg_path.is_file():
+        try:
+            cfg_txt = cfg_path.read_text(encoding="utf-8", errors="ignore")
+            has_jp_dir = bool(re.search(r"[\u3040-\u30ff]", str(root)))
+            if has_jp_dir and re.search(r"(?m)^FromLanguage\s*=\s*en\s*$", cfg_txt):
+                issues.append({
+                    "code": "from_lang_mismatch",
+                    "severity": "warn",
+                    "title": "实时配置源语言被锁定为英文，可能忽略日文对白",
+                    "detail": "重新点击「启动游戏」将自动刷新为 FromLanguage=auto，确保界面与日文对白全部被捕获。",
+                })
+        except OSError:
+            pass
+
+    has_error = any(i["severity"] == "error" for i in issues)
+    return {
+        "healthy": not has_error,
+        "issues": issues,
+        "non_ascii_path": non_ascii_dir or non_ascii_exe,
+        "log_checked": log_checked,
+        "runtime_type": runtime_type,
+    }

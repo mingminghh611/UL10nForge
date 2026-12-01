@@ -34,6 +34,7 @@ class GameInfo:
     is_unity: bool = False
     recommended_loader: str = "bepinex"  # bepinex | melonloader
     protection_warning: str = ""
+    engine_hint: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -156,6 +157,28 @@ class RoleEndpointConfig:
         return cls(**{k: v for k, v in data.items() if k in fields})
 
 
+CLOUD_CONCURRENCY_OPTIONS: tuple[int, ...] = (1, 3, 5, 10, 15, 20)
+LOCAL_CONCURRENCY_OPTIONS: tuple[int, ...] = (1, 2, 3, 4, 5)
+DEFAULT_CLOUD_CONCURRENCY = 5
+DEFAULT_LOCAL_CONCURRENCY = 2
+
+
+def normalize_cloud_concurrency(value: Any) -> int:
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_CLOUD_CONCURRENCY
+    return max(1, min(20, n))
+
+
+def normalize_local_concurrency(value: Any) -> int:
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_LOCAL_CONCURRENCY
+    return max(1, min(5, n))
+
+
 @dataclass
 class AppSettings:
     """Application settings persisted in global.db."""
@@ -169,6 +192,8 @@ class AppSettings:
     font_id: str = "notoserif"       # Selected in-game Chinese font (notoserif | lxgwwenkai | fusionpixel)
     quote_style: str = "auto"        # auto | corner (「…」) | curly (“…”)
     overlay_hotkey: str = "Alt+L"    # Global in-game HUD toggle hotkey
+    cloud_concurrency: int = DEFAULT_CLOUD_CONCURRENCY  # 1..20 (recommended: 5)
+    local_concurrency: int = DEFAULT_LOCAL_CONCURRENCY  # 1..5  (recommended: 2)
     translate_role: RoleEndpointConfig = field(
         default_factory=lambda: RoleEndpointConfig(mode="local", temperature=0.25, max_tokens=1024)
     )
@@ -188,6 +213,8 @@ class AppSettings:
             "font_id": self.font_id,
             "quote_style": self.quote_style,
             "overlay_hotkey": self.overlay_hotkey,
+            "cloud_concurrency": normalize_cloud_concurrency(self.cloud_concurrency),
+            "local_concurrency": normalize_local_concurrency(self.local_concurrency),
             "translate_role": self.translate_role.to_dict(),
             "reason_role": self.reason_role.to_dict(),
         }
@@ -210,6 +237,8 @@ class AppSettings:
             font_id=str(data.get("font_id", "notoserif") or "notoserif"),
             quote_style=quote_style,
             overlay_hotkey=str(data.get("overlay_hotkey", "Alt+L") or "Alt+L").strip() or "Alt+L",
+            cloud_concurrency=normalize_cloud_concurrency(data.get("cloud_concurrency", DEFAULT_CLOUD_CONCURRENCY)),
+            local_concurrency=normalize_local_concurrency(data.get("local_concurrency", DEFAULT_LOCAL_CONCURRENCY)),
             translate_role=RoleEndpointConfig.from_dict(data.get("translate_role")),
             reason_role=RoleEndpointConfig.from_dict(data.get("reason_role")),
         )

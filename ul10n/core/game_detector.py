@@ -163,6 +163,83 @@ def detect_protection_markers(root: Path) -> str:
     return ""
 
 
+def detect_non_unity_engine(root: Path, exe: Path | None = None) -> str:
+    """Identify common non-Unity engines (read-only, <5ms) so users get an exact, honest diagnosis."""
+    try:
+        names = {p.name.casefold() for p in root.iterdir()}
+    except OSError:
+        names = set()
+
+    # Folder-level markers first (zero binary I/O)
+    if (root / "Engine" / "Binaries").is_dir() or any(n.endswith(".pak") for n in names):
+        return "Unreal Engine"
+    if (root / "renpy").is_dir() or any(n.endswith(".rpa") for n in names):
+        return "Ren'Py"
+    if (root / "data.win").is_file() or "audiogroup1.dat" in names:
+        return "GameMaker"
+    if (root / "www" / "data").is_dir() or (root / "data" / "System.json").is_file() or any(
+        n.startswith("game.rgss") for n in names
+    ):
+        return "RPG Maker"
+    if (root / "resources" / "app.asar").is_file() or "nw.dll" in names or "nw.exe" in names:
+        return "Electron / NW.js"
+    if any(n.endswith(".pck") for n in names):
+        return "Godot Engine"
+    if any(n.endswith(".xp3") for n in names):
+        return "KiriKiri (吉里吉里)"
+
+    # Lightweight PE / overlay inspection on the main executable
+    if exe and exe.is_file():
+        try:
+            size = exe.stat().st_size
+            with exe.open("rb") as f:
+                head = f.read(min(size, 4 * 1024 * 1024))
+                tail = b""
+                if size > 4 * 1024 * 1024:
+                    f.seek(max(0, size - 64 * 1024))
+                    tail = f.read(64 * 1024)
+            # CopperCube embeds `flce` packed world overlay & AttacksActorsWithTags / irrlicht-style strings
+            if b"AttacksActorsWithTags" in head or b"CopperCube" in head or b"flce06" in head or b"flce06" in tail:
+                return "CopperCube 引擎"
+            if b"GDPC" in tail or b"Godot Engine" in head:
+                return "Godot Engine"
+            if b"UnrealEngine" in head or b"UE4Game" in head or b"UE5Game" in head:
+                return "Unreal Engine"
+            if b"GameMaker" in head or b"YoYo Games" in head:
+                return "GameMaker"
+            if b"electron.asar" in head or b"Chrome/Electron" in head:
+                return "Electron / Chromium"
+            if b"pyi-runtime-tmpdir" in head or b"MEI\x0c\x0b\x0a" in tail:
+                return "PyInstaller 打包程序"
+            # Check PE overlay magic (e.g. CopperCube `flce` right after last PE section)
+            if len(head) >= 64 and head[:2] == b"MZ":
+                pe_off = struct.unpack_from("<I", head, 0x3C)[0]
+                if pe_off + 24 < len(head) and head[pe_off : pe_off + 4] == b"PE\x00\x00":
+                    num_sec = struct.unpack_from("<H", head, pe_off + 6)[0]
+                    opt_sz = struct.unpack_from("<H", head, pe_off + 20)[0]
+                    sec_off = pe_off + 24 + opt_sz
+                    max_end = 0
+                    for i in range(min(num_sec, 32)):
+                        off = sec_off + i * 40
+                        if off + 24 > len(head):
+                            break
+                        raw_sz, raw_ptr = struct.unpack_from("<II", head, off + 16)
+                        if raw_ptr + raw_sz > max_end:
+                            max_end = raw_ptr + raw_sz
+                    if 0 < max_end < size - 8:
+                        with exe.open("rb") as f2:
+                            f2.seek(max_end)
+                            ov = f2.read(16)
+                        if ov.startswith(b"flce"):
+                            return "CopperCube 引擎"
+                        if ov.startswith(b"GDPC"):
+                            return "Godot Engine"
+        except OSError:
+            pass
+        return "非 Unity 单文件/其他引擎"
+    return "非 Unity 目录"
+
+
 def detect_game(game_dir: str | Path) -> GameInfo:
     """Inspect a game folder (auto-descending nested wrappers) and return Unity metadata."""
     selected = Path(game_dir).resolve()
@@ -190,6 +267,7 @@ def detect_game(game_dir: str | Path) -> GameInfo:
     unity_version = _probe_unity_version(root, data_dir) if is_unity else ""
     name = exe.stem if exe else root.name
     protection_warning = detect_protection_markers(root) if is_unity else ""
+    engine_hint = "" if is_unity else detect_non_unity_engine(root, exe)
 
     return GameInfo(
         game_dir=str(root),
@@ -202,6 +280,7 @@ def detect_game(game_dir: str | Path) -> GameInfo:
         is_unity=is_unity,
         recommended_loader="bepinex",
         protection_warning=protection_warning,
+        engine_hint=engine_hint,
     )
 
 

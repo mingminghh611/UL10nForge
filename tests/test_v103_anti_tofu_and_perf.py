@@ -93,7 +93,7 @@ def test_unity6_il2cpp_and_mono_4_layer_font_deployment_and_framework_trimming(t
 
 
 def test_live_xuat_avoids_midgame_file_rewrite_stutter_and_flushes_on_shutdown(tmp_path: Path):
-    assert VERSION == "1.0.3"
+    assert tuple(int(x) for x in VERSION.split(".")) >= (1, 0, 3)
     game_dir = tmp_path / "SmoothGame"
     managed = game_dir / "SmoothGame_Data" / "Managed"
     managed.mkdir(parents=True)

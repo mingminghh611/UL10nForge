@@ -10,6 +10,7 @@ Single lifecycle manager replacing legacy multi-manager fragmentation:
 from __future__ import annotations
 
 import ctypes
+import os
 import secrets
 import shutil
 import socket
@@ -107,6 +108,7 @@ class ManagedServer:
     process: subprocess.Popen
     last_used: float
     idle_ttl: float = 0.0  # 0 = stay resident until stop()
+    parallel_slots: int = 1
 
     @property
     def alive(self) -> bool:
@@ -204,7 +206,7 @@ class LlamaRuntimeManager:
         }
         self._servers: dict[str, ManagedServer] = {}
         self._starting: set[str] = set()
-        self._client_pool: dict[tuple[str, str, str, str, str, bool], LLMClient] = {}
+        self._client_pool: dict[tuple[str, str, str, str, str, bool, int], LLMClient] = {}
         self._job_handle = _create_kill_on_close_job()
         self._gpu_name, self._gpu_vendor = _detect_gpu_info()
         self._nvidia_gpu = self._gpu_name if self._gpu_vendor == "nvidia" else None
@@ -337,13 +339,15 @@ class LlamaRuntimeManager:
         model: str,
         *,
         live: bool = False,
+        max_concurrency: int = 0,
     ) -> LLMClient:
-        key = (role, mode, base_url, api_key, model, live)
+        eff_conc = max(0, int(max_concurrency or 0))
+        key = (role, mode, base_url, api_key, model, live, eff_conc)
         with self._lock:
             existing = self._client_pool.get(key)
             if existing is not None:
                 return existing
-            # Evict stale pooled clients for the same role/live flag if endpoint changed
+            # Evict stale pooled clients for the same role/live flag if endpoint or concurrency changed
             stale_keys = [k for k in self._client_pool if k[0] == role and k[5] == live and k != key]
             stale_clients = [self._client_pool.pop(k) for k in stale_keys]
             is_live_api = live and mode == "api"
@@ -353,7 +357,7 @@ class LlamaRuntimeManager:
                 model,
                 timeout=(35.0 if is_live_api else (25.0 if live else 90.0)),
                 max_retries=(2 if is_live_api else (1 if live else None)),
-                max_concurrency=(4 if is_live_api else (6 if mode == "api" else 0)),
+                max_concurrency=eff_conc,
             )
             setattr(client, "_pooled", True)
             self._client_pool[key] = client
@@ -371,22 +375,45 @@ class LlamaRuntimeManager:
     ) -> LLMClient:
         """Return a ready LLMClient for `translate` or `reason`, auto-starting local server if needed."""
         cfg = self._role_cfg(settings, role)
+        cloud_conc = max(1, min(20, int(getattr(settings, "cloud_concurrency", 5) or 5)))
+        local_conc = max(1, min(5, int(getattr(settings, "local_concurrency", 2) or 2)))
 
         if cfg.mode == "api":
             if not cfg.base_url or not cfg.model:
                 raise RuntimeError(f"在线 API（{role}）尚未填写接口地址或模型名。")
             if pooled:
                 return self._get_or_create_pooled_client(
-                    role, "api", cfg.base_url, cfg.api_key, cfg.model, live=live
+                    role,
+                    "api",
+                    cfg.base_url,
+                    cfg.api_key,
+                    cfg.model,
+                    live=live,
+                    max_concurrency=cloud_conc,
                 )
-            return LLMClient(cfg.base_url, cfg.api_key, cfg.model)
+            return LLMClient(cfg.base_url, cfg.api_key, cfg.model, max_concurrency=cloud_conc)
 
-        srv = self.ensure_local_server(role, hardware_mode=settings.hardware_mode)
+        srv = self.ensure_local_server(
+            role,
+            hardware_mode=settings.hardware_mode,
+            parallel_slots=(local_conc if role == "translate" else 1),
+        )
         if pooled:
             return self._get_or_create_pooled_client(
-                role, "local", srv.base_url, srv.api_key, srv.model_path.stem, live=live
+                role,
+                "local",
+                srv.base_url,
+                srv.api_key,
+                srv.model_path.stem,
+                live=live,
+                max_concurrency=(local_conc if role == "translate" else 1),
             )
-        return LLMClient(srv.base_url, srv.api_key, srv.model_path.stem)
+        return LLMClient(
+            srv.base_url,
+            srv.api_key,
+            srv.model_path.stem,
+            max_concurrency=(local_conc if role == "translate" else 1),
+        )
 
     def acquire_live_translate_client(self, settings: AppSettings) -> LLMClient:
         """Return a warm keep-alive pooled client for real-time XUAT translation (0ms handshake)."""
@@ -395,15 +422,40 @@ class LlamaRuntimeManager:
             return self.create_client_for_role("translate", settings)
         return self.create_client_for_role("translate", settings, pooled=True, live=True)
 
-    def ensure_local_server(self, role: str, *, hardware_mode: str = "auto") -> ManagedServer:
+    def ensure_local_server(
+        self,
+        role: str,
+        *,
+        hardware_mode: str = "auto",
+        parallel_slots: int | None = None,
+    ) -> ManagedServer:
         # Per-role startup mutex guarantees concurrent cold-start requests never spawn duplicate servers
         role_lock = self._role_locks.setdefault(role, threading.Lock())
+        desired_slots = max(1, min(5, int(parallel_slots))) if (role == "translate" and parallel_slots) else (2 if role == "translate" else 1)
         with role_lock:
+            stale_srv: ManagedServer | None = None
             with self._lock:
                 srv = self._servers.get(role)
                 if srv and srv.alive:
-                    srv.last_used = time.monotonic()
-                    return srv
+                    if role != "translate" or parallel_slots is None or srv.parallel_slots == desired_slots:
+                        srv.last_used = time.monotonic()
+                        return srv
+                    # Parallel slot count changed by user: restart cleanly so llama-server applies new --parallel
+                    stale_srv = self._servers.pop(role, None)
+                    stale_keys = [k for k in self._client_pool if k[0] == role]
+                    stale_clients = [self._client_pool.pop(k) for k in stale_keys]
+                else:
+                    stale_clients = []
+            for sc in stale_clients:
+                sc.close()
+            if stale_srv and stale_srv.alive:
+                stale_srv.process.terminate()
+                try:
+                    stale_srv.process.wait(timeout=6)
+                except subprocess.TimeoutExpired:
+                    stale_srv.process.kill()
+
+            with self._lock:
                 model_path = self.discover_model(role)
                 if model_path is None:
                     raise RuntimeError(f"models/ 目录下未找到 {role} 模型文件（.gguf）。")
@@ -422,6 +474,7 @@ class LlamaRuntimeManager:
                     gpu_layers=gpu_layers,
                     port=port,
                     api_key=api_key,
+                    parallel_slots=desired_slots,
                 )
                 with self._lock:
                     self._servers[role] = srv
@@ -444,12 +497,21 @@ class LlamaRuntimeManager:
         gpu_layers: int,
         port: int,
         api_key: str,
+        parallel_slots: int = 2,
     ) -> ManagedServer:
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         log_path = self.logs_dir / f"llama-{role}.log"
+        cpu_count = os.cpu_count() or 4
+        # Cap llama-server CPU threads to <=50% of host cores so 3D games always retain dedicated cores
+        # with zero scheduler starvation ("走路卡顿" prevention).
+        gen_threads = max(2, min(4, cpu_count // 2))
+        batch_threads = max(2, min(6, cpu_count // 2))
+        eff_parallel = max(1, min(5, int(parallel_slots or 2))) if role == "translate" else 1
         if role == "translate":
-            ctx_size = "6144" if gpu_layers > 0 else "4096"
-            parallel = "6" if gpu_layers > 0 else "4"
+            # Allocate >=1024 ctx tokens per parallel slot (min 2048) so higher concurrency never overflows slot ctx
+            # while keeping KV-cache VRAM lean at the recommended 2 slots (2048 ctx).
+            ctx_size = str(max(2048, eff_parallel * 1024))
+            parallel = str(eff_parallel)
         else:
             ctx_size = "8192"
             parallel = "1"
@@ -462,6 +524,8 @@ class LlamaRuntimeManager:
             "--ctx-size", ctx_size,
             "--n-gpu-layers", str(gpu_layers),
             "--parallel", parallel,
+            "--threads", str(gen_threads),
+            "--threads-batch", str(batch_threads),
             "--flash-attn", "auto",
         ]
         if role == "translate":
@@ -512,6 +576,7 @@ class LlamaRuntimeManager:
                         process=proc,
                         last_used=time.monotonic(),
                         idle_ttl=self.reason_idle_ttl if role == "reason" else 0.0,
+                        parallel_slots=eff_parallel,
                     )
             except httpx.HTTPError:
                 pass

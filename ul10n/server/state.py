@@ -16,6 +16,7 @@ from ul10n.core.hook_deployer import (
     build_standalone_patch_zip,
     deploy_hook,
     get_xuat_paths,
+    inspect_hook_diagnostics,
     refresh_hook_config,
     uninstall_hook,
 )
@@ -230,16 +231,34 @@ class AppServices:
             return store
 
     def resolve_effective_source_lang(self, project: GameProject) -> str:
-        """Resolve concrete XUAT `FromLanguage` value (honoring explicit user choice or safe auto-detect)."""
+        """Resolve concrete XUAT `FromLanguage` value.
+
+        CRITICAL: When `source_lang == "auto"`, ALWAYS emit `auto` into AutoTranslatorConfig.ini!
+        In XUnity.AutoTranslator (`LanguageHelper.IsTranslatable`), `FromLanguage=auto` accepts ALL
+        source scripts (ja/en/ko/ru/mixed), whereas auto-locking to `en` from English UI buttons
+        (START/LOAD/SAVE/CONFIG) causes XUnity to silently drop 100% of Japanese/Korean Galgame
+        dialogue lines! When the user explicitly selects a language, honor that choice.
+        """
         explicit = (project.source_lang or "auto").strip().lower()
         if explicit and explicit != "auto":
             return explicit
-        store = self.project_store(project.id)
-        entries = store.all_entries()
-        if not entries:
-            return "auto"
-        detected = detect_source_language(e.original for e in entries[:150])
-        return detected or "auto"
+        return "auto"
+
+    def get_project_diagnostics(self, project: GameProject) -> dict[str, Any]:
+        """Run read-only engine, path-encoding, and BepInEx/MelonLoader log health diagnostics."""
+        info = detect_game(project.game_dir)
+        diag = inspect_hook_diagnostics(
+            project.game_dir,
+            loader=project.loader,
+            is_unity=info.is_unity,
+            engine_hint=info.engine_hint,
+            runtime_type=info.runtime_type,
+            executable=info.executable,
+        )
+        diag["is_unity"] = info.is_unity
+        diag["engine_hint"] = info.engine_hint
+        diag["protection_warning"] = info.protection_warning
+        return diag
 
     def remove_project(self, project_id: str) -> None:
         """Remove a project cleanly, closing its SQLite handle and deleting its project DB."""

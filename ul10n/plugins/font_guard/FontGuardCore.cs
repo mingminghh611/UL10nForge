@@ -77,6 +77,10 @@ namespace UL10nForge.FontGuard
         private static readonly uint[] CjkProbeCodepoints = new uint[] { 0x7684u, 0x4E2Du, 0x6587u, 0x662Fu }; // 的 中 文 是
 
         private static object _managedUiToolkitFont;
+        private static object _cachedLiveShader;
+        private static DateTime _lastScenePassUtc = DateTime.MinValue;
+        private static bool _hasObservedLegacyText;
+        private static int _legacyScanCount;
         private static int _dynamicAttempts;
         private static bool _dynamicSucceeded;
         private static int _bundleAttempts;
@@ -117,6 +121,38 @@ namespace UL10nForge.FontGuard
             _logWarn = logWarn ?? delegate { };
         }
 
+        public static void RunSceneLoadedPass(bool isAdditive)
+        {
+            if (_config == null) return;
+            // CRITICAL PERF FIX ("走路卡顿"): Open-world / 3D Unity games stream map chunks via
+            // LoadSceneMode.Additive while the player walks. Never run FindObjectsOfType /
+            // FindObjectsOfTypeAll scans on additive chunk loads once TMP fallback is healthy!
+            if (isAdditive && IsTmpHealthy)
+            {
+                return;
+            }
+            DateTime now = DateTime.UtcNow;
+            if (IsTmpHealthy && (now - _lastScenePassUtc).TotalSeconds < 2.5)
+            {
+                return;
+            }
+            _lastScenePassUtc = now;
+            RunGuardPass(false);
+        }
+
+        public static bool IsAdditiveLoadMode(object mode)
+        {
+            if (mode == null) return false;
+            try
+            {
+                return Convert.ToInt32(mode) == 1; // UnityEngine.SceneManagement.LoadSceneMode.Additive == 1
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         public static void RunGuardPass(bool forceRefreshMeshes)
         {
             if (_config == null) return;
@@ -131,8 +167,14 @@ namespace UL10nForge.FontGuard
 
             if (_config.EnableLegacyTextFix)
             {
-                try { GuardLegacyTextComponents(); }
-                catch (Exception ex) { SafeWarn("Legacy text guard error: " + UnwrapEx(ex)); }
+                // Run full legacy component scans during startup (first 4 passes), and on later scene
+                // loads only when the game was observed to actually use legacy TextMesh / UGUI Text / NGUI.
+                if (_legacyScanCount < 4 || _hasObservedLegacyText)
+                {
+                    _legacyScanCount++;
+                    try { GuardLegacyTextComponents(); }
+                    catch (Exception ex) { SafeWarn("Legacy text guard error: " + UnwrapEx(ex)); }
+                }
             }
         }
 
@@ -924,13 +966,21 @@ namespace UL10nForge.FontGuard
 
         private static object FindLiveTmpShader(Type tmpSettingsType, Type tmpFontType)
         {
+            if (!IsUnityNull(_cachedLiveShader) && IsShaderSupported(_cachedLiveShader))
+            {
+                return _cachedLiveShader;
+            }
             try
             {
                 if (tmpSettingsType != null)
                 {
                     object defFont = GetPropOrField(null, tmpSettingsType, "defaultFontAsset");
                     object sh = ExtractSupportedShaderFromFont(defFont);
-                    if (!IsUnityNull(sh)) return sh;
+                    if (!IsUnityNull(sh))
+                    {
+                        _cachedLiveShader = sh;
+                        return sh;
+                    }
                 }
             }
             catch
@@ -944,7 +994,11 @@ namespace UL10nForge.FontGuard
                 {
                     if (IsManagedTmpFont(loaded[i])) continue;
                     object sh = ExtractSupportedShaderFromFont(loaded[i]);
-                    if (!IsUnityNull(sh)) return sh;
+                    if (!IsUnityNull(sh))
+                    {
+                        _cachedLiveShader = sh;
+                        return sh;
+                    }
                 }
             }
             catch
@@ -968,7 +1022,11 @@ namespace UL10nForge.FontGuard
                         try
                         {
                             object sh = findMi.Invoke(null, new object[] { names[i] });
-                            if (IsShaderSupported(sh)) return sh;
+                            if (IsShaderSupported(sh))
+                            {
+                                _cachedLiveShader = sh;
+                                return sh;
+                            }
                         }
                         catch
                         {
@@ -2014,6 +2072,7 @@ namespace UL10nForge.FontGuard
             {
                 Type mrType = FindType("UnityEngine.MeshRenderer");
                 List<object> tms = FindSceneObjects(tmType);
+                if (tms.Count > 0) _hasObservedLegacyText = true;
                 for (int i = 0; i < tms.Count; i++)
                 {
                     object tm = tms[i];
@@ -2078,6 +2137,7 @@ namespace UL10nForge.FontGuard
             if (uiTextType != null)
             {
                 List<object> texts = FindSceneObjects(uiTextType);
+                if (texts.Count > 0) _hasObservedLegacyText = true;
                 for (int i = 0; i < texts.Count; i++)
                 {
                     object ut = texts[i];
@@ -2107,6 +2167,7 @@ namespace UL10nForge.FontGuard
             if (uiLabelType != null)
             {
                 List<object> labels = FindSceneObjects(uiLabelType);
+                if (labels.Count > 0) _hasObservedLegacyText = true;
                 for (int i = 0; i < labels.Count; i++)
                 {
                     object lbl = labels[i];

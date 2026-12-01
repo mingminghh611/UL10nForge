@@ -10,6 +10,8 @@ Key optimizations:
 from __future__ import annotations
 
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import Callable
 
@@ -413,14 +415,23 @@ class TranslationPipeline:
         glossary_matcher: GlossaryMatcher | None = None,
         max_items_per_batch: int = 15,
         max_chars_per_batch: int = 1600,
+        max_workers: int = 1,
         is_cancelled: Callable[[], bool] | None = None,
         on_item: Callable[[TranslationOutcome], None] | None = None,
+        on_wait_live: Callable[[], None] | None = None,
     ) -> list[TranslationOutcome]:
-        """Token-efficient JSON-keyed batch translation for cloud APIs with strict per-item fallback."""
+        """Token-efficient JSON-keyed batch translation for cloud APIs with true multi-worker concurrency."""
         outcomes: list[TranslationOutcome] = []
+        out_lock = threading.Lock()
         ctx = context if context is not None else self.project_store.load_context()
         matcher = self._resolve_matcher(ctx, glossary, glossary_matcher)
         need_llm: list[Entry] = []
+
+        def _record(oc: TranslationOutcome) -> None:
+            with out_lock:
+                outcomes.append(oc)
+                if on_item:
+                    on_item(oc)
 
         # Step 1: Resolve zero-token local hits first (respecting project glossary priority)
         for entry in entries:
@@ -429,48 +440,30 @@ class TranslationPipeline:
             orig = entry.original
             if not is_translatable(orig):
                 upd = self.project_store.upsert_entry(orig, orig, status=STATUS_SKIPPED, source=entry.source)
-                oc = TranslationOutcome(upd, orig, from_cache=True, ok=True)
-                outcomes.append(oc)
-                if on_item:
-                    on_item(oc)
+                _record(TranslationOutcome(upd, orig, from_cache=True, ok=True))
                 continue
             if not force_retranslate:
                 existing = self.project_store.get_by_original(orig)
                 if existing and existing.status == STATUS_SKIPPED:
-                    oc = TranslationOutcome(existing, orig, from_cache=True, ok=True)
-                    outcomes.append(oc)
-                    if on_item:
-                        on_item(oc)
+                    _record(TranslationOutcome(existing, orig, from_cache=True, ok=True))
                     continue
                 if existing and (existing.locked or existing.status in (STATUS_EDITED, STATUS_TRANSLATED)) and existing.translation:
-                    oc = TranslationOutcome(existing, existing.translation, from_cache=True, ok=True)
-                    outcomes.append(oc)
-                    if on_item:
-                        on_item(oc)
+                    _record(TranslationOutcome(existing, existing.translation, from_cache=True, ok=True))
                     continue
                 exact_term = matcher.exact_project_lookup(orig)
                 if exact_term:
                     upd = self.project_store.upsert_entry(orig, exact_term, status=STATUS_TRANSLATED, source=entry.source, quality_note="")
-                    oc = TranslationOutcome(upd, exact_term, from_cache=True, ok=True)
-                    outcomes.append(oc)
-                    if on_item:
-                        on_item(oc)
+                    _record(TranslationOutcome(upd, exact_term, from_cache=True, ok=True))
                     continue
                 builtin = lookup_builtin_ui(orig)
                 if builtin:
                     upd = self.project_store.upsert_entry(orig, builtin, status=STATUS_TRANSLATED, source=entry.source, quality_note="")
-                    oc = TranslationOutcome(upd, builtin, from_cache=True, ok=True)
-                    outcomes.append(oc)
-                    if on_item:
-                        on_item(oc)
+                    _record(TranslationOutcome(upd, builtin, from_cache=True, ok=True))
                     continue
                 mem_hit = self._try_safe_memory_hit(orig, matcher)
                 if mem_hit:
                     upd = self.project_store.upsert_entry(orig, mem_hit, status=STATUS_TRANSLATED, source=entry.source, quality_note="")
-                    oc = TranslationOutcome(upd, mem_hit, from_cache=True, ok=True)
-                    outcomes.append(oc)
-                    if on_item:
-                        on_item(oc)
+                    _record(TranslationOutcome(upd, mem_hit, from_cache=True, ok=True))
                     continue
             need_llm.append(entry)
 
@@ -491,10 +484,13 @@ class TranslationPipeline:
 
         base_temp = max(0.0, min(1.0, float(self.temperature)))
 
-        # Step 3: Translate each batch with tag masking & verify every item strictly
-        for chunk in chunks:
+        def _process_chunk(chunk: list[Entry]) -> None:
             if is_cancelled and is_cancelled():
-                break
+                return
+            if on_wait_live:
+                on_wait_live()
+            if is_cancelled and is_cancelled():
+                return
             if len(chunk) == 1:
                 oc = self.translate_one(
                     chunk[0].original,
@@ -505,10 +501,8 @@ class TranslationPipeline:
                     glossary=glossary,
                     glossary_matcher=matcher,
                 )
-                outcomes.append(oc)
-                if on_item:
-                    on_item(oc)
-                continue
+                _record(oc)
+                return
 
             masked_pack = [protect_inline_markup(e.original) for e in chunk]
             masked_originals = [m[0] for m in masked_pack]
@@ -555,10 +549,7 @@ class TranslationPipeline:
                             preserve_locked=not force_retranslate,
                         )
                         self._maybe_store_memory(e.original, candidate, matcher)
-                        oc = TranslationOutcome(upd, candidate, from_cache=False, ok=True)
-                        outcomes.append(oc)
-                        if on_item:
-                            on_item(oc)
+                        _record(TranslationOutcome(upd, candidate, from_cache=False, ok=True))
                         continue
 
                 # Strict per-item fallback guarantees zero dropped or corrupted entries
@@ -571,8 +562,19 @@ class TranslationPipeline:
                     glossary=glossary,
                     glossary_matcher=matcher,
                 )
-                outcomes.append(oc)
-                if on_item:
-                    on_item(oc)
+                _record(oc)
+
+        # Step 3: Execute chunks sequentially or concurrently up to user's cloud_concurrency!
+        eff_workers = max(1, min(int(max_workers or 1), len(chunks), 20))
+        if eff_workers <= 1 or len(chunks) <= 1:
+            for chunk in chunks:
+                if is_cancelled and is_cancelled():
+                    break
+                _process_chunk(chunk)
+        else:
+            with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+                futs = [pool.submit(_process_chunk, ch) for ch in chunks]
+                for fut in as_completed(futs):
+                    fut.result()
 
         return outcomes

@@ -2,7 +2,7 @@ using System;
 using System.IO;
 using MelonLoader;
 
-[assembly: MelonInfo(typeof(UL10nForge.FontGuard.FontGuardMelonMod), "UL10nForge FontGuard", "1.0.3", "UL10nForge")]
+[assembly: MelonInfo(typeof(UL10nForge.FontGuard.FontGuardMelonMod), "UL10nForge FontGuard", "1.0.4", "UL10nForge")]
 [assembly: MelonGame(null, null)]
 
 namespace UL10nForge.FontGuard
@@ -47,7 +47,7 @@ namespace UL10nForge.FontGuard
 
         public override void OnSceneWasLoaded(int buildIndex, string sceneName)
         {
-            FontGuardCore.RunGuardPass(false);
+            FontGuardCore.RunSceneLoadedPass(false);
         }
     }
 }

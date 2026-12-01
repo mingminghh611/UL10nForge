@@ -5,6 +5,7 @@ import hashlib
 import json
 import sqlite3
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -402,8 +403,14 @@ class ProjectStore:
     def __init__(self, db_path: str | Path):
         self.db_path = Path(db_path)
         self._lock = threading.RLock()
+        self._stats_cache: dict[str, int] | None = None
+        self._stats_dirty: bool = True
+        self._stats_ts: float = 0.0
         self.conn = _connect(self.db_path)
         self._init_schema()
+
+    def _invalidate_stats(self) -> None:
+        self._stats_dirty = True
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -508,6 +515,7 @@ class ProjectStore:
                             (now, existing["id"]),
                         )
                         self.conn.commit()
+                        self._invalidate_stats()
                         refreshed = self.conn.execute(
                             "SELECT * FROM entries WHERE id=?", (existing["id"],)
                         ).fetchone()
@@ -533,6 +541,7 @@ class ProjectStore:
                     (new_tr, new_st, new_src, new_lock, new_rl, new_rr, new_qn, now, prev_tr, existing["id"]),
                 )
             self.conn.commit()
+            self._invalidate_stats()
             row = self.conn.execute(
                 "SELECT * FROM entries WHERE original=?", (original,)
             ).fetchone()
@@ -579,6 +588,8 @@ class ProjectStore:
                 else:
                     skipped += 1
             self.conn.commit()
+            if added or updated:
+                self._invalidate_stats()
         return {"added": added, "updated": updated, "skipped": skipped}
 
     def update_entry_by_id(
@@ -615,6 +626,7 @@ class ProjectStore:
                 (new_tr, new_st, new_lk, new_rl, new_rr, new_qn, _now(), prev_tr, entry_id),
             )
             self.conn.commit()
+            self._invalidate_stats()
             updated = self.conn.execute("SELECT * FROM entries WHERE id=?", (entry_id,)).fetchone()
         return self._row_to_entry(updated)
 
@@ -638,6 +650,7 @@ class ProjectStore:
                 (prev_tr, cur_tr, STATUS_EDITED, _now(), entry_id),
             )
             self.conn.commit()
+            self._invalidate_stats()
             updated = self.conn.execute("SELECT * FROM entries WHERE id=?", (entry_id,)).fetchone()
         return self._row_to_entry(updated)
 
@@ -671,18 +684,22 @@ class ProjectStore:
                 if refreshed:
                     updated_entries.append(self._row_to_entry(refreshed))
             self.conn.commit()
+            if updated_entries:
+                self._invalidate_stats()
         return updated_entries
 
     def delete_entry(self, entry_id: int) -> None:
         with self._lock:
             self.conn.execute("DELETE FROM entries WHERE id=?", (entry_id,))
             self.conn.commit()
+            self._invalidate_stats()
 
     def clear_entries(self) -> int:
         """Delete all translation entries in this project and return deleted count."""
         with self._lock:
             cur = self.conn.execute("DELETE FROM entries")
             self.conn.commit()
+            self._invalidate_stats()
             return int(cur.rowcount or 0)
 
     def mark_live_seen(self, entry_id: int) -> Entry | None:
@@ -693,6 +710,7 @@ class ProjectStore:
                 (_now(), entry_id),
             )
             self.conn.commit()
+            self._invalidate_stats()
             row = self.conn.execute("SELECT * FROM entries WHERE id=?", (entry_id,)).fetchone()
         return self._row_to_entry(row) if row else None
 
@@ -740,6 +758,8 @@ class ProjectStore:
                     )
                     changed += 1
             self.conn.commit()
+            if changed:
+                self._invalidate_stats()
         return changed
 
     def find_glossary_impacted(self, term: str, expected_translation: str) -> list[Entry]:
@@ -826,44 +846,60 @@ class ProjectStore:
                 rows = self.conn.execute("SELECT * FROM entries ORDER BY id ASC").fetchall()
         return [self._row_to_entry(r) for r in rows]
 
-    def stats(self) -> dict[str, int]:
-        counts = {
-            "total": 0,
-            STATUS_PENDING: 0,
-            STATUS_TRANSLATED: 0,
-            STATUS_EDITED: 0,
-            STATUS_FLAGGED: 0,
-            STATUS_FAILED: 0,
-            STATUS_SKIPPED: 0,
-        }
+    def stats(self, *, max_stale_sec: float = 0.0) -> dict[str, int]:
+        """Return entry statistics with O(1) cache reuse & optional burst throttling (`max_stale_sec`)."""
         with self._lock:
-            rows = self.conn.execute(
-                "SELECT status, COUNT(*) AS c FROM entries GROUP BY status"
-            ).fetchall()
-            live_count = int(
-                self.conn.execute(
-                    "SELECT COUNT(*) AS c FROM entries WHERE source = 'xuat_live'"
-                ).fetchone()["c"]
-            )
-            reviewed_count = int(
-                self.conn.execute(
-                    "SELECT COUNT(*) AS c FROM entries WHERE review_level IN ('PASS', 'FIXED') AND status != 'skipped'"
-                ).fetchone()["c"]
-            )
-        for r in rows:
-            st = r["status"]
-            c = int(r["c"])
-            counts["total"] += c
-            if st in counts:
-                counts[st] = c
-        counts["live"] = live_count
-        counts["static"] = max(0, counts["total"] - live_count)
-        counts["reviewed"] = reviewed_count
-        counts["attention"] = counts[STATUS_FLAGGED] + counts[STATUS_FAILED]
-        counts["done"] = counts[STATUS_TRANSLATED] + counts[STATUS_EDITED]
-        actionable = max(0, counts["total"] - counts[STATUS_SKIPPED])
-        counts["percent"] = round(counts["done"] * 100 / actionable) if actionable else 0
-        return counts
+            now = time.monotonic()
+            if self._stats_cache is not None:
+                if not self._stats_dirty:
+                    return dict(self._stats_cache)
+                if max_stale_sec > 0.0 and (now - self._stats_ts) <= max_stale_sec:
+                    return dict(self._stats_cache)
+            counts = {
+                "total": 0,
+                STATUS_PENDING: 0,
+                STATUS_TRANSLATED: 0,
+                STATUS_EDITED: 0,
+                STATUS_FLAGGED: 0,
+                STATUS_FAILED: 0,
+                STATUS_SKIPPED: 0,
+            }
+            # Single-pass aggregation instead of 3 separate full-table scans!
+            row = self.conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS c_pending,
+                    SUM(CASE WHEN status = 'translated' THEN 1 ELSE 0 END) AS c_translated,
+                    SUM(CASE WHEN status = 'edited' THEN 1 ELSE 0 END) AS c_edited,
+                    SUM(CASE WHEN status = 'flagged' THEN 1 ELSE 0 END) AS c_flagged,
+                    SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS c_failed,
+                    SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END) AS c_skipped,
+                    SUM(CASE WHEN source = 'xuat_live' THEN 1 ELSE 0 END) AS c_live,
+                    SUM(CASE WHEN review_level IN ('PASS', 'FIXED') AND status != 'skipped' THEN 1 ELSE 0 END) AS c_reviewed
+                FROM entries
+                """
+            ).fetchone()
+            counts["total"] = int(row["total"] or 0)
+            counts[STATUS_PENDING] = int(row["c_pending"] or 0)
+            counts[STATUS_TRANSLATED] = int(row["c_translated"] or 0)
+            counts[STATUS_EDITED] = int(row["c_edited"] or 0)
+            counts[STATUS_FLAGGED] = int(row["c_flagged"] or 0)
+            counts[STATUS_FAILED] = int(row["c_failed"] or 0)
+            counts[STATUS_SKIPPED] = int(row["c_skipped"] or 0)
+            live_count = int(row["c_live"] or 0)
+            reviewed_count = int(row["c_reviewed"] or 0)
+            counts["live"] = live_count
+            counts["static"] = max(0, counts["total"] - live_count)
+            counts["reviewed"] = reviewed_count
+            counts["attention"] = counts[STATUS_FLAGGED] + counts[STATUS_FAILED]
+            counts["done"] = counts[STATUS_TRANSLATED] + counts[STATUS_EDITED]
+            actionable = max(0, counts["total"] - counts[STATUS_SKIPPED])
+            counts["percent"] = round(counts["done"] * 100 / actionable) if actionable else 0
+            self._stats_cache = dict(counts)
+            self._stats_dirty = False
+            self._stats_ts = now
+            return counts
 
     # ── Glossary ──────────────────────────────────────────────────────────
 

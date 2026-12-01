@@ -22,8 +22,8 @@ from ul10n import VERSION
 from ul10n.core.exporter import export_entries_as_format
 from ul10n.core.font_compat import sanitize_for_legacy_static_atlas
 from ul10n.core.fonts import get_font_option, list_fonts
-from ul10n.core.game_detector import detect_protection_markers
-from ul10n.core.hook_deployer import get_xuat_paths
+from ul10n.core.game_detector import detect_game, detect_protection_markers
+from ul10n.core.hook_deployer import ensure_ascii_launch_dir, get_xuat_paths
 from ul10n.core.models import (
     AppSettings,
     Entry,
@@ -214,9 +214,9 @@ def _content_disposition(filename: str) -> str:
     return f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}"
 
 
-def _safe_prewarm(svc: AppServices, hardware_mode: str) -> None:
+def _safe_prewarm(svc: AppServices, hardware_mode: str, parallel_slots: int | None = None) -> None:
     try:
-        svc.runtime.ensure_local_server("translate", hardware_mode=hardware_mode)
+        svc.runtime.ensure_local_server("translate", hardware_mode=hardware_mode, parallel_slots=parallel_slots)
     except Exception:
         pass
 
@@ -360,7 +360,7 @@ def create_app(
                     {
                         "project_id": pid,
                         "entry": live_entry.to_dict(),
-                        "stats": store.stats(),
+                        "stats": store.stats(max_stale_sec=0.5),
                         "from_cache": True,
                     },
                 )
@@ -383,7 +383,7 @@ def create_app(
             svc.mark_live_dirty(pid)
             svc.bus.publish(
                 "live_entry",
-                {"project_id": pid, "entry": entry.to_dict(), "stats": store.stats(), "from_cache": True},
+                {"project_id": pid, "entry": entry.to_dict(), "stats": store.stats(max_stale_sec=0.5), "from_cache": True},
             )
             return True, exact_term
 
@@ -397,7 +397,7 @@ def create_app(
             svc.mark_live_dirty(pid)
             svc.bus.publish(
                 "live_entry",
-                {"project_id": pid, "entry": entry.to_dict(), "stats": store.stats(), "from_cache": True},
+                {"project_id": pid, "entry": entry.to_dict(), "stats": store.stats(max_stale_sec=0.5), "from_cache": True},
             )
             return True, builtin
 
@@ -480,7 +480,7 @@ def create_app(
                 {
                     "project_id": pid,
                     "entry": err_entry.to_dict(),
-                    "stats": store.stats(),
+                    "stats": store.stats(max_stale_sec=0.5),
                     "from_cache": False,
                 },
             )
@@ -499,7 +499,7 @@ def create_app(
             {
                 "project_id": pid,
                 "entry": outcome.entry.to_dict(),
-                "stats": store.stats(),
+                "stats": store.stats(max_stale_sec=0.5),
                 "from_cache": outcome.from_cache,
             },
         )
@@ -559,6 +559,7 @@ def create_app(
                 glossary=glossary,
                 glossary_matcher=matcher,
                 max_items_per_batch=12,
+                max_workers=cfg.cloud_concurrency,
             )
             any_fresh = False
             for oc in outcomes:
@@ -663,11 +664,19 @@ def create_app(
             raise HTTPException(status_code=400, detail="请选择有效的游戏文件夹路径")
         project, import_stats = await asyncio.to_thread(svc.open_game_dir, str(p))
         store = svc.project_store(project.id)
+        diag = await asyncio.to_thread(svc.get_project_diagnostics, project)
+        p_dict = project.to_dict()
+        p_dict["is_unity"] = diag.get("is_unity", True)
+        p_dict["engine_hint"] = diag.get("engine_hint", "")
+        p_dict["non_ascii_path"] = diag.get("non_ascii_path", False)
+        p_dict["protection_warning"] = diag.get("protection_warning", "")
+        p_dict["diagnostics"] = diag
         return {
-            "project": project.to_dict(),
+            "project": p_dict,
             "stats": store.stats(),
             "context": store.load_context().to_dict(),
             "imported": import_stats,
+            "diagnostics": diag,
         }
 
     @app.get("/api/projects/{project_id}")
@@ -677,17 +686,27 @@ def create_app(
             raise HTTPException(status_code=404, detail="项目不存在")
         svc.active_project_id = project_id
         store = svc.project_store(project_id)
+        diag = await asyncio.to_thread(svc.get_project_diagnostics, project)
         p_dict = project.to_dict()
-        p_dict["protection_warning"] = (
-            detect_protection_markers(Path(project.game_dir))
-            if Path(project.game_dir).is_dir()
-            else ""
-        )
+        p_dict["is_unity"] = diag.get("is_unity", True)
+        p_dict["engine_hint"] = diag.get("engine_hint", "")
+        p_dict["non_ascii_path"] = diag.get("non_ascii_path", False)
+        p_dict["protection_warning"] = diag.get("protection_warning", "")
+        p_dict["diagnostics"] = diag
         return {
             "project": p_dict,
             "stats": store.stats(),
             "context": store.load_context().to_dict(),
+            "diagnostics": diag,
         }
+
+    @app.get("/api/projects/{project_id}/diagnostics")
+    async def get_project_diagnostics(project_id: str):
+        project = svc.global_store.get_project(project_id)
+        if not project:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        diag = await asyncio.to_thread(svc.get_project_diagnostics, project)
+        return {"ok": True, "diagnostics": diag}
 
     @app.delete("/api/projects/{project_id}")
     async def delete_project(project_id: str):
@@ -782,9 +801,17 @@ def create_app(
         if exe is None or not exe.is_file():
             raise HTTPException(status_code=404, detail="未在游戏目录找到可执行程序（.exe）")
 
+        info = detect_game(game_dir)
+        if not info.is_unity:
+            hint = f"（识别为 {info.engine_hint}）" if info.engine_hint else ""
+            raise HTTPException(
+                status_code=400,
+                detail=f"当前目录不是 Unity 引擎游戏{hint}，UL10nForge 仅支持 Unity 游戏，无法注入实时汉化插件。",
+            )
+
         # Auto-ensure hook is deployed, safe config refreshed & dictionary synced before launching
         auto_deployed = False
-        if not project.hook_deployed and project.runtime_type in ("mono", "il2cpp"):
+        if not project.hook_deployed and info.runtime_type in ("mono", "il2cpp"):
             try:
                 await asyncio.to_thread(svc.deploy_project_hook, project_id, project.loader)
                 auto_deployed = True
@@ -798,15 +825,26 @@ def create_app(
         cfg = svc.settings()
         if cfg.translate_role.mode == "local":
             threading.Thread(
-                target=lambda: _safe_prewarm(svc, cfg.hardware_mode),
+                target=lambda: _safe_prewarm(svc, cfg.hardware_mode, cfg.local_concurrency),
                 daemon=True,
             ).start()
 
-        cmd = [str(exe)]
+        # Pure-ASCII NTFS junction bridge prevents Unity Mono HarmonyX `Illegal byte sequence` crash
+        # when launching games stored inside Japanese/Chinese/non-ASCII folders!
+        launch_dir, used_ascii_bridge, bridge_note = await asyncio.to_thread(
+            ensure_ascii_launch_dir, game_dir, project_id
+        )
+        launch_exe = launch_dir / exe.name
+        if not launch_exe.is_file():
+            launch_dir = game_dir
+            launch_exe = exe
+            used_ascii_bridge = False
+
+        cmd = [str(launch_exe)]
         if req and req.borderless:
             cmd.append("-popupwindow")
         try:
-            subprocess.Popen(cmd, cwd=str(game_dir))
+            subprocess.Popen(cmd, cwd=str(launch_dir))
         except OSError as exc:
             raise HTTPException(status_code=500, detail=f"启动游戏失败：{exc}") from exc
         return {
@@ -814,6 +852,8 @@ def create_app(
             "executable": exe.name,
             "borderless": bool(req and req.borderless),
             "auto_deployed": auto_deployed,
+            "ascii_bridge": used_ascii_bridge,
+            "ascii_bridge_note": bridge_note,
         }
 
     @app.post("/api/projects/{project_id}/import-text")
@@ -1143,8 +1183,13 @@ def create_app(
             if e.id is not None:
                 prev_map[e.id] = [targets[j].original for j in range(max(0, i - 2), i)]
 
-        workers = 4 if len(targets) >= 4 else 1
         client = svc.runtime.create_client_for_role("translate", cfg)
+        desired_workers = (
+            cfg.cloud_concurrency
+            if (cfg.translate_role.mode == "api" or bool(getattr(client, "is_cloud", False)))
+            else cfg.local_concurrency
+        )
+        workers = max(1, min(int(desired_workers or 1), len(targets)))
         done_n = 0
         fail_n = 0
         last_push = 0.0
@@ -1179,27 +1224,28 @@ def create_app(
                 def _on_batch_item(outcome):
                     nonlocal done_n, fail_n, last_push
                     svc.put_cached_entry(project_id, outcome.entry)
-                    if outcome.ok:
-                        done_n += 1
-                        task.done += 1
-                    else:
-                        fail_n += 1
-                        task.failed += 1
-                    task.current = base_offset + done_n + fail_n
-                    now = time.monotonic()
-                    is_last = (done_n + fail_n) >= len(targets)
-                    if is_last or (now - last_push) >= 0.35:
-                        last_push = now
-                        svc.bus.publish(
-                            "live_entry",
-                            {
-                                "project_id": project_id,
-                                "entry": outcome.entry.to_dict(),
-                                "stats": store.stats(),
-                                "from_cache": outcome.from_cache,
-                            },
-                        )
-                    emit()
+                    with progress_lock:
+                        if outcome.ok:
+                            done_n += 1
+                            task.done += 1
+                        else:
+                            fail_n += 1
+                            task.failed += 1
+                        task.current = base_offset + done_n + fail_n
+                        now = time.monotonic()
+                        is_last = (done_n + fail_n) >= len(targets)
+                        if is_last or (now - last_push) >= 0.35:
+                            last_push = now
+                            svc.bus.publish(
+                                "live_entry",
+                                {
+                                    "project_id": project_id,
+                                    "entry": outcome.entry.to_dict(),
+                                    "stats": store.stats(max_stale_sec=0.35),
+                                    "from_cache": outcome.from_cache,
+                                },
+                            )
+                        emit()
 
                 pipeline.translate_batch_cloud(
                     targets,
@@ -1208,8 +1254,10 @@ def create_app(
                     context=ctx,
                     glossary=glossary,
                     glossary_matcher=matcher,
+                    max_workers=workers,
                     is_cancelled=cancel.is_set,
                     on_item=_on_batch_item,
+                    on_wait_live=lambda: svc.wait_if_live_busy(cancel),
                 )
             elif workers == 1:
                 for entry in targets:
@@ -1974,15 +2022,17 @@ def create_app(
         if old.hardware_mode != updated.hardware_mode:
             await asyncio.to_thread(svc.runtime.stop_all)
         else:
-            if old.translate_role.mode == "local" and updated.translate_role.mode == "api":
+            if (old.translate_role.mode == "local" and updated.translate_role.mode == "api") or (
+                old.local_concurrency != updated.local_concurrency and updated.translate_role.mode == "local"
+            ):
                 await asyncio.to_thread(svc.runtime.stop_role, "translate")
-            elif old.translate_role != updated.translate_role:
+            elif old.translate_role != updated.translate_role or old.cloud_concurrency != updated.cloud_concurrency:
                 await asyncio.to_thread(svc.runtime.invalidate_client_pool, "translate")
             if (updated.disable_reasoning and not old.disable_reasoning) or (
                 old.reason_role.mode == "local" and updated.reason_role.mode == "api"
             ):
                 await asyncio.to_thread(svc.runtime.stop_role, "reason")
-            elif old.reason_role != updated.reason_role:
+            elif old.reason_role != updated.reason_role or old.cloud_concurrency != updated.cloud_concurrency:
                 await asyncio.to_thread(svc.runtime.invalidate_client_pool, "reason")
         if old.overlay_hotkey != updated.overlay_hotkey and svc.overlay is not None:
             try:
@@ -2033,9 +2083,13 @@ def create_app(
     @app.post("/api/runtime/start")
     async def start_runtime(req: RuntimeRoleReq):
         role = req.role if req.role in ("translate", "reason") else "translate"
+        cur_cfg = svc.settings()
         try:
             await asyncio.to_thread(
-                svc.runtime.ensure_local_server, role, hardware_mode=svc.settings().hardware_mode
+                svc.runtime.ensure_local_server,
+                role,
+                hardware_mode=cur_cfg.hardware_mode,
+                parallel_slots=(cur_cfg.local_concurrency if role == "translate" else 1),
             )
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc

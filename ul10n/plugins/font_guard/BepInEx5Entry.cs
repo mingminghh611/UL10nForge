@@ -5,7 +5,7 @@ using BepInEx;
 
 namespace UL10nForge.FontGuard
 {
-    [BepInPlugin("com.ul10nforge.fontguard", "UL10nForge FontGuard", "1.0.3")]
+    [BepInPlugin("com.ul10nforge.fontguard", "UL10nForge FontGuard", "1.0.4")]
     [BepInDependency("gravydevsupreme.xunity.autotranslator", BepInDependency.DependencyFlags.SoftDependency)]
     public sealed class FontGuardMonoPlugin : BaseUnityPlugin
     {
@@ -76,7 +76,7 @@ namespace UL10nForge.FontGuard
 
         private static void OnSceneLoadedGeneric<TScene, TMode>(TScene scene, TMode mode)
         {
-            FontGuardCore.RunGuardPass(false);
+            FontGuardCore.RunSceneLoadedPass(FontGuardCore.IsAdditiveLoadMode(mode));
         }
     }
 }

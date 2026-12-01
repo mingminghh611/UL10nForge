@@ -461,12 +461,15 @@ class LLMClient:
         self.max_retries = (3 if self.is_cloud else 2) if max_retries is None else max_retries
         self._usage_lock = threading.Lock()
         self._client_lock = threading.Lock()
-        self._semaphore = threading.BoundedSemaphore(max_concurrency) if max_concurrency > 0 else None
+        self.max_concurrency = max(0, int(max_concurrency or 0))
+        self._semaphore = threading.BoundedSemaphore(self.max_concurrency) if self.max_concurrency > 0 else None
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
         self.total_requests = 0
         self._force_direct = False
-        self._limits = httpx.Limits(max_connections=24, max_keepalive_connections=16)
+        conn_cap = max(32, self.max_concurrency + 8)
+        keep_cap = max(24, self.max_concurrency + 4)
+        self._limits = httpx.Limits(max_connections=conn_cap, max_keepalive_connections=keep_cap)
         self._client, self._using_proxy = _create_httpx_client(
             timeout=self.timeout,
             is_loopback=self.is_loopback,

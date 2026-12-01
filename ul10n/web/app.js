@@ -470,23 +470,44 @@ function renderWorkbench() {
   if (srcSel) srcSel.value = p.source_lang || "auto";
 
   const hookPill = $("#wb-hook-pill");
-  hookPill.textContent = p.hook_deployed ? "已接入 · 可直接游玩" : "待启动时自动接入";
-  hookPill.classList.toggle("deployed", Boolean(p.hook_deployed));
+  const isUnity = p.is_unity !== false;
+  if (!isUnity) {
+    hookPill.textContent = p.engine_hint ? `非 Unity（${p.engine_hint}）` : "非 Unity 引擎";
+    hookPill.classList.remove("deployed");
+  } else {
+    hookPill.textContent = p.hook_deployed ? "已接入 · 可直接游玩" : "待启动时自动接入";
+    hookPill.classList.toggle("deployed", Boolean(p.hook_deployed));
+  }
+
+  const diagIssues = Array.isArray(p.diagnostics?.issues) ? p.diagnostics.issues : [];
+  const severeIssues = diagIssues.filter((i) => i.severity === "error" || i.severity === "warn");
+  const infoIssues = diagIssues.filter((i) => i.severity === "info");
 
   const protWarn = $("#wb-protection-warn");
   if (protWarn) {
-    if (p.protection_warning) {
-      protWarn.textContent = `⚠ ${p.protection_warning}`;
+    const warnLines = [];
+    if (p.protection_warning) warnLines.push(`⚠ ${p.protection_warning}`);
+    for (const iss of severeIssues.slice(0, 2)) {
+      warnLines.push(`⚠ ${iss.title}：${iss.detail}`);
+    }
+    if (warnLines.length) {
+      protWarn.textContent = warnLines.join(" ｜ ");
       protWarn.hidden = false;
     } else {
       protWarn.hidden = true;
     }
   }
 
-  // Dynamic-load expectation banner when static UI count is tiny
+  // Dynamic-load & non-ASCII ASCII-bridge expectation banner
   const dynHint = $("#wb-dynamic-hint");
   if (dynHint) {
-    if (st.total < 25 && st.live === 0) {
+    if (!isUnity) {
+      dynHint.hidden = true;
+    } else if (infoIssues.length) {
+      const iss = infoIssues[0];
+      dynHint.textContent = `💡 ${iss.title}：${iss.detail}`;
+      dynHint.hidden = false;
+    } else if (st.total < 25 && st.live === 0) {
       dynHint.textContent =
         "💡 提示：该游戏采用动态加载剧情或外置剧本，安全预扫描仅提取界面文本。启动游戏游玩时，画面中出现的对白将自动实时拦截翻译（首次约 0.3 秒，之后永久离线秒出）。";
       dynHint.hidden = false;
@@ -1379,6 +1400,10 @@ function renderSettings() {
   $("#chk-sound-effects").checked = s.sound_effects !== false;
   const hkSel = $("#sel-overlay-hotkey");
   if (hkSel) hkSel.value = s.overlay_hotkey || "Alt+L";
+  const cloudConcSel = $("#sel-cloud-concurrency");
+  if (cloudConcSel) cloudConcSel.value = String(s.cloud_concurrency || 5);
+  const localConcSel = $("#sel-local-concurrency");
+  if (localConcSel) localConcSel.value = String(s.local_concurrency || 2);
 
   $("#api-tr-url").value = s.translate_role?.base_url || "";
   $("#api-tr-model").value = s.translate_role?.model || "";
@@ -1401,6 +1426,8 @@ async function saveSettingsFromUI({ silent = false } = {}) {
   const theme = $("#seg-theme button.active")?.dataset.val || "dark";
   const quote_style = $("#seg-quote-style button.active")?.dataset.val || "auto";
   const overlay_hotkey = $("#sel-overlay-hotkey")?.value || "Alt+L";
+  const cloud_concurrency = Number($("#sel-cloud-concurrency")?.value || 5) || 5;
+  const local_concurrency = Number($("#sel-local-concurrency")?.value || 2) || 2;
   const rsUrl = $("#api-rs-url").value.trim();
   const rsModel = $("#api-rs-model").value.trim();
   const rsKey = $("#api-rs-key").value.trim();
@@ -1413,6 +1440,8 @@ async function saveSettingsFromUI({ silent = false } = {}) {
     hardware_mode,
     quote_style,
     overlay_hotkey,
+    cloud_concurrency,
+    local_concurrency,
     disable_reasoning: $("#chk-disable-reasoning").checked,
     sound_effects: $("#chk-sound-effects").checked,
     auto_sync_xuat: $("#chk-auto-sync").checked,
@@ -1722,6 +1751,33 @@ function bindEvents() {
     await api("/api/settings", { method: "PUT", body: { auto_sync_xuat: enabled } }).catch(() => {});
   });
 
+  $("#sel-cloud-concurrency")?.addEventListener("change", async (e) => {
+    const val = Number(e.target.value) || 5;
+    sfx.tap();
+    try {
+      const res = await api("/api/settings", { method: "PUT", body: { cloud_concurrency: val } });
+      state.settings = res.settings;
+      state.runtime = res.runtime;
+      toast(`云端 API 并发数已设为 ${res.settings.cloud_concurrency} 并立即生效`);
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  $("#sel-local-concurrency")?.addEventListener("change", async (e) => {
+    const val = Number(e.target.value) || 2;
+    sfx.tap();
+    try {
+      const res = await api("/api/settings", { method: "PUT", body: { local_concurrency: val } });
+      state.settings = res.settings;
+      state.runtime = res.runtime;
+      renderRuntime();
+      toast(`本地模型并发数已设为 ${res.settings.local_concurrency}（下次翻译自动按新槽位启动）`);
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
   $("#btn-theme").addEventListener("click", async () => {
     const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
     applyTheme(next);
@@ -1821,7 +1877,8 @@ function bindEvents() {
       sfx.launch();
       const hk = state.settings?.overlay_hotkey || "Alt+L";
       const prefix = res.auto_deployed ? "已自动接入插件并启动" : "已同步词典并启动";
-      toast(`${prefix} ${res.executable}，游戏中按 ${hk} 可呼出悬浮改译窗`);
+      const bridgeTag = res.ascii_bridge ? "（已自动启用纯英文启动通道）" : "";
+      toast(`${prefix} ${res.executable}${bridgeTag}，游戏中按 ${hk} 可呼出悬浮改译窗`);
     } catch (err) {
       toast(err.message, "err");
     } finally {

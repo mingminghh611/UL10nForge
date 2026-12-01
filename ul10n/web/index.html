@@ -480,6 +480,20 @@
                   </div>
                 </div>
 
+                <div class="setting-row">
+                  <div>
+                    <div class="setting-name">本地模型并发数</div>
+                    <div class="setting-desc">控制本地推理槽位与批量并发（最高 5；推荐 2 兼顾游戏零卡顿，高显存批翻可调高）</div>
+                  </div>
+                  <select id="sel-local-concurrency" class="input input-sm">
+                    <option value="1">1（最低占用）</option>
+                    <option value="2" selected>2（推荐）</option>
+                    <option value="3">3（较快）</option>
+                    <option value="4">4（高速）</option>
+                    <option value="5">5（最高并发）</option>
+                  </select>
+                </div>
+
                 <div class="model-cards">
                   <div class="model-mini-card">
                     <div>
@@ -540,6 +554,21 @@
                     <button class="btn btn-ghost btn-sm" id="btn-fetch-rs-models">拉取模型列表</button>
                     <button class="btn btn-subtle btn-sm" id="btn-test-rs-api">测试审校接口</button>
                   </div>
+                </div>
+
+                <div class="setting-row">
+                  <div>
+                    <div class="setting-name">云端 API 并发数</div>
+                    <div class="setting-desc">批量翻译与实时突发请求的最大并发连接数（最高 20；若遇 429 限流建议选 3~5）</div>
+                  </div>
+                  <select id="sel-cloud-concurrency" class="input input-sm">
+                    <option value="1">1（单线程防限流）</option>
+                    <option value="3">3（稳健）</option>
+                    <option value="5" selected>5（推荐）</option>
+                    <option value="10">10（高速）</option>
+                    <option value="15">15（极速）</option>
+                    <option value="20">20（极限高并发）</option>
+                  </select>
                 </div>
               </div>
             </div>

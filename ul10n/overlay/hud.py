@@ -163,7 +163,9 @@ class InGameOverlayHUD:
             eid = ent.get("id")
             if eid is not None:
                 self._recent_live_ids[int(eid)] = time.monotonic()
-            self._cmd_q.put(("refresh", None))
+            # Zero Tkinter queue churn while HUD is hidden during active gameplay
+            if self._visible:
+                self._cmd_q.put(("refresh", None))
 
     def _register_preferred_hotkey(self, user32) -> bool:
         try:
@@ -868,8 +870,8 @@ class InGameOverlayHUD:
                     last_live_refresh["ts"] = now
                     last_live_refresh["pending"] = False
                     _refresh_list(keep_selection=True)
-            # Slow idle poll when hidden (250ms) so background overlay uses virtually zero CPU during gameplay
-            root.after(120 if self._visible else 250, _drain_commands)
+            # Slow idle poll when hidden (500ms) so background overlay uses virtually zero CPU during gameplay
+            root.after(120 if self._visible else 500, _drain_commands)
 
         root.after(200, _drain_commands)
         try:
