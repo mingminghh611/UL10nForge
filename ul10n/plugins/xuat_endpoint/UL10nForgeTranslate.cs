@@ -26,7 +26,7 @@ namespace UL10nForge.Endpoint
         private string _friendlyName = "UL10nForge";
         private int _maxConcurrency = 8;
         private int _maxBatchSize = 12;
-        private float _delaySeconds = 0.04f;
+        private float _delaySeconds = 0.1f;
 
         public override string Id { get { return "UL10nForgeTranslate"; } }
         public override string FriendlyName { get { return _friendlyName; } }
@@ -51,14 +51,22 @@ namespace UL10nForge.Endpoint
             int batch = context.GetOrCreateSetting("UL10nForge", "MaxBatchSize", 12);
             _maxBatchSize = batch < 1 ? 1 : (batch > 20 ? 20 : batch);
 
-            float delay = context.GetOrCreateSetting("UL10nForge", "DelaySeconds", 0.04f);
-            if (delay < 0.01f) delay = 0.01f;
-            if (delay > 0.5f) delay = 0.5f;
+            // XUnity's InitializationContext.SetTranslationDelay strictly enforces >= 0.1f
+            float delay = context.GetOrCreateSetting("UL10nForge", "DelaySeconds", 0.1f);
+            if (float.IsNaN(delay) || float.IsInfinity(delay) || delay < 0.1f) delay = 0.1f;
+            if (delay > 1.0f) delay = 1.0f;
             _delaySeconds = delay;
 
             Uri uri = new Uri(_endpoint);
             context.DisableCertificateChecksFor(uri.Host);
-            context.SetTranslationDelay(_delaySeconds);
+            try
+            {
+                context.SetTranslationDelay(_delaySeconds);
+            }
+            catch
+            {
+                try { context.SetTranslationDelay(0.1f); } catch { }
+            }
             context.DisableSpamChecks();
             _friendlyName = "UL10nForge Fast (" + uri.Host + ")";
 
@@ -92,8 +100,8 @@ namespace UL10nForge.Endpoint
             }
             string jsonBody = EncodeTextsJson(texts);
             XUnityWebRequest req = new XUnityWebRequest("POST", _endpoint, jsonBody);
-            req.Headers["Content-Type"] = "application/json; charset=utf-8";
-            req.Headers["Accept"] = "application/json";
+            req.Headers[HttpRequestHeader.ContentType] = "application/json; charset=utf-8";
+            req.Headers[HttpRequestHeader.Accept] = "application/json";
             context.Complete(req);
         }
 

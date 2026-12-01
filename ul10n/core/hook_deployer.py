@@ -154,7 +154,7 @@ def _build_xuat_config(
             f"Url={endpoint_url}\n"
             f"MaxConcurrency={eff_live_conc}\n"
             "MaxBatchSize=12\n"
-            "DelaySeconds=0.04\n"
+            "DelaySeconds=0.1\n"
             "\n[Custom]\n"
             f"Url={endpoint_url}\n"
             "EnableShortDelay=True\n"
@@ -1190,6 +1190,14 @@ def inspect_hook_diagnostics(
                 "severity": "error",
                 "title": "XUnity 自动翻译上次因高频刷新被安全熔断",
                 "detail": "日志检测到 SPAM DETECTED，游戏内逐字动画或高频 UI 触发了熔断保护。重新点击「启动游戏」将应用最新的抗熔断与高性能缓存配置。",
+            })
+
+        if "Error occurred during the initialization of the selected translate endpoint" in log_text:
+            issues.append({
+                "code": "endpoint_init_failed",
+                "severity": "error",
+                "title": "实时翻译端点初始化失败",
+                "detail": "XUnity 日志记录翻译端点初始化报错（导致实时翻译未生效）。请重新点击「启动游戏」自动更新 UL10nForgeTranslate 插件与配置文件。",
             })
 
         if "Shutting down translator endpoint" in log_text or "HasFailedDueToConsecutiveErrors" in log_text:

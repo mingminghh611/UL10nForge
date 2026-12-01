@@ -615,9 +615,16 @@ def create_app(
     @app.post("/xuat/translate/{project_id}")
     async def xuat_translate_post(request: Request, project_id: str | None = None):
         ctype = (request.headers.get("content-type") or "").lower()
-        if "application/json" in ctype:
-            body = await request.json()
-            if isinstance(body, dict) and isinstance(body.get("texts"), list):
+        raw_bytes = await request.body()
+        raw_text = raw_bytes.decode("utf-8", errors="replace")
+        body: Any = None
+        if "application/json" in ctype or raw_text.lstrip().startswith('{"texts":') or raw_text.lstrip().startswith('{"text":'):
+            try:
+                body = json.loads(raw_text)
+            except Exception:
+                body = None
+        if isinstance(body, dict):
+            if isinstance(body.get("texts"), list):
                 items = [str(item) for item in body["texts"]]
                 # Try cloud micro-batching for 2+ uncached lines (speaker + dialogue in 1 single RTT!)
                 if len(items) >= 2:
@@ -628,11 +635,11 @@ def create_app(
                 tasks = [asyncio.to_thread(_handle_xuat_text, project_id, t) for t in items]
                 results = await asyncio.gather(*tasks)
                 return {"translations": [_deliver_xuat_text(project_id, s) for s in results]}
-            text = str((body or {}).get("text") or "")
-            translated = await asyncio.to_thread(_handle_xuat_text, project_id, text)
-            return {"translation": _deliver_xuat_text(project_id, translated)}
-        raw = (await request.body()).decode("utf-8", errors="replace")
-        translated = await asyncio.to_thread(_handle_xuat_text, project_id, raw)
+            if "text" in body:
+                text = str(body.get("text") or "")
+                translated = await asyncio.to_thread(_handle_xuat_text, project_id, text)
+                return {"translation": _deliver_xuat_text(project_id, translated)}
+        translated = await asyncio.to_thread(_handle_xuat_text, project_id, raw_text)
         return PlainTextResponse(_deliver_xuat_text(project_id, translated))
 
     # ── Projects & Hook Management ────────────────────────────────────────

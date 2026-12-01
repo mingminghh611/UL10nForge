@@ -195,7 +195,7 @@ def test_galgame_english_ui_buttons_never_lock_from_language_to_en(tmp_path: Pat
         # Galgame capture, low-latency endpoint, anti-softlock & anti-stutter settings
         assert "Endpoint=UL10nForgeTranslate" in cfg
         assert "FallbackEndpoint=CustomTranslate" in cfg
-        assert "DelaySeconds=0.04" in cfg
+        assert "DelaySeconds=0.1" in cfg
         assert "MaxBatchSize=12" in cfg
         assert "MaxCharactersPerTranslation=1200" in cfg
         assert "TextGetterCompatibilityMode=True" in cfg
@@ -565,6 +565,7 @@ def test_fast_endpoint_il2cpp_melon_cleanup_and_vn_control_tags(tmp_path: Path, 
     cfg_il2 = get_xuat_paths(il2_dir, "bepinex")["config"].read_text(encoding="utf-8")
     assert "Endpoint=UL10nForgeTranslate" in cfg_il2
     assert "MaxConcurrency=10" in cfg_il2
+    assert "DelaySeconds=0.1" in cfg_il2  # XUnity strictly rejects < 0.1f in InitializationContext.SetTranslationDelay!
     assert "TextGetterCompatibilityMode=False" in cfg_il2  # IL2CPP does not support TextGetterCompatHooks
     assert "IgnoreVirtualTextSetterCallingRules=True" in cfg_il2
     assert "DisableTextMeshProScrollInEffects=False" in cfg_il2
