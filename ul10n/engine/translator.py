@@ -26,10 +26,13 @@ from ul10n.core.models import (
     STATUS_TRANSLATED,
 )
 from ul10n.core.quality import (
+    ExclusionMatcher,
     GlossaryMatcher,
     apply_quote_style,
     check_translation_quality,
     clean_model_output,
+    extract_placeholders,
+    is_noisy_context_line,
     is_safe_for_global_memory,
     is_short_ui_button,
     is_translatable,
@@ -104,38 +107,63 @@ def build_translation_messages(
     fix_hint: str = "",
     prev_originals: list[str] | None = None,
     short_ui: bool = False,
+    minimal_mode: bool = False,
 ) -> list[dict[str, str]]:
     """Build KV-cache-friendly prompts for Hy-MT3 or general instruction LLMs."""
-    lang_name = _TARGET_LANG_NAMES.get(target_lang.casefold(), "Simplified Chinese")
-    neighbors = [s.strip().replace("\n", " ")[:120] for s in (prev_originals or []) if s and s.strip()][-2:]
+    lang_key = target_lang.casefold()
+    lang_name = _TARGET_LANG_NAMES.get(lang_key, "Simplified Chinese")
+    neighbors = [
+        s.strip().replace("\n", " ")[:120]
+        for s in (prev_originals or [])
+        if s and s.strip() and not is_noisy_context_line(s)
+    ][-2:]
 
     if is_hy_mt_model(model_name):
+        # Hy-MT3 (1.8B) is a specialized translation model trained on concise official templates.
+        # NEVER inject English metadata keys (`Style:`, `Adjacent lines`, `tokens (⟦S0⟧)`, `<color=...>`)
+        # which cause 1.8B models to translate/echo the prompt itself into the game dialogue!
+        is_zh_target = lang_key in ("zh-cn", "zh", "zh-tw")
+        zh_label = "繁体中文" if lang_key == "zh-tw" else "简体中文"
+        has_special_tokens = ("⟦S" in source_text) or bool(extract_placeholders(source_text))
         lines: list[str] = []
-        if context.is_ready:
-            ctx_parts = [p for p in (context.genre, context.setting, context.style) if p]
-            if ctx_parts:
-                lines.append(f"Game context: {' / '.join(ctx_parts)}")
-            if context.notes:
-                lines.append("Notes: " + "; ".join(context.notes[:2]))
-        if glossary_hits:
+
+        if is_zh_target:
+            has_ref = False
+            if not minimal_mode:
+                if context.is_ready:
+                    ctx_parts = [p.strip() for p in (context.genre, context.setting, context.style) if p and p.strip()]
+                    if ctx_parts:
+                        lines.append("背景：" + " / ".join(ctx_parts))
+                        has_ref = True
+                if neighbors and not fix_hint:
+                    lines.append("上文：" + " | ".join(neighbors))
+                    has_ref = True
+                if glossary_hits:
+                    lines.append("参考下面的翻译：")
+                    for src, dst in glossary_hits:
+                        lines.append(f"{src} 翻译成 {dst}")
+                    has_ref = True
+                if has_ref:
+                    lines.append("")
+
+            if has_ref:
+                inst = f"参考上面的信息，将以下文本翻译为{zh_label}，注意不需要翻译上文，只需要输出翻译后的结果，不要额外解释："
+            else:
+                inst = f"将以下文本翻译为{zh_label}，注意只需要输出翻译后的结果，不要额外解释："
+            if has_special_tokens:
+                inst += "保留其中的占位符和格式标记不要改动。"
+            lines.extend([inst, "", source_text])
+            return [{"role": "user", "content": "\n".join(lines)}]
+
+        if not minimal_mode and glossary_hits:
             lines.append("Reference the following translations:")
             for src, dst in glossary_hits:
                 lines.append(f"{src} translates to {dst}")
             lines.append("")
-        if neighbors and not fix_hint:
-            lines.append("Adjacent lines for context only (do NOT translate them): " + " | ".join(neighbors))
-        if short_ui and not fix_hint:
-            lines.append("Style: concise UI button/label (2-4 Chinese characters preferred).")
-        if fix_hint:
-            lines.append(f"Important requirement: {fix_hint}")
-        lines.extend([
-            f"Translate the following game text into {lang_name}. "
-            "Preserve all placeholders ({0}, {{A}}, %s), tokens (⟦S0⟧), tags (<color=...>), and line breaks. "
-            "If {{A}}/{{B}} appear, they represent runtime numbers; keep them intact with natural Chinese measure words. "
-            "Output ONLY the translation without explanation:",
-            "",
-            source_text,
-        ])
+        inst_en = f"Translate the following segment into {lang_name}, without additional explanation."
+        if has_special_tokens:
+            inst_en += " Keep all placeholders and format markers intact."
+        lines.extend([inst_en, "", source_text])
         return [{"role": "user", "content": "\n".join(lines)}]
 
     # General instruction LLM (Qwen3.5 / DeepSeek / OpenAI / Gemini):
@@ -256,7 +284,20 @@ class TranslationPipeline:
             context,
         )
 
-    def _try_safe_memory_hit(self, original: str, matcher: GlossaryMatcher) -> str | None:
+    def _resolve_exclusion_matcher(
+        self, exclusion_matcher: ExclusionMatcher | None
+    ) -> ExclusionMatcher:
+        if exclusion_matcher is not None:
+            return exclusion_matcher
+        rules = self.project_store.load_exclusion_rules()
+        return ExclusionMatcher(rules.source_patterns, rules.output_patterns)
+
+    def _try_safe_memory_hit(
+        self,
+        original: str,
+        matcher: GlossaryMatcher,
+        excl: ExclusionMatcher | None = None,
+    ) -> str | None:
         """Return cross-game memory hit ONLY when safe (no project glossary conflict or ambiguous 1-word risk)."""
         if matcher.has_project_hit(original):
             return None
@@ -266,7 +307,7 @@ class TranslationPipeline:
         mem_tr, mem_src = mem_entry
         if mem_src != "manual" and not is_safe_for_global_memory(original, "ai"):
             return None
-        if not check_translation_quality(original, mem_tr).passed:
+        if not check_translation_quality(original, mem_tr, exclusion_matcher=excl).passed:
             return None
         return apply_quote_style(mem_tr, self.quote_style)
 
@@ -289,13 +330,28 @@ class TranslationPipeline:
         context: GameContext | None = None,
         glossary: list[GlossaryItem] | None = None,
         glossary_matcher: GlossaryMatcher | None = None,
+        exclusion_matcher: ExclusionMatcher | None = None,
         prev_originals: list[str] | None = None,
     ) -> TranslationOutcome:
-        """Translate a single string with full cache/glossary/quality/persistence loop."""
+        """Translate a single string with full cache/glossary/exclusion/quality/persistence loop."""
         # 1. Non-translatable short-circuit
         if not is_translatable(original):
             entry = self.project_store.upsert_entry(
                 original, original, status=STATUS_SKIPPED, source=source
+            )
+            return TranslationOutcome(entry, original, from_cache=True, ok=True)
+
+        excl = self._resolve_exclusion_matcher(exclusion_matcher)
+
+        # 1b. User-configured source exclusion short-circuit (always keep original untouched)
+        src_excl_rule = excl.match_source(original)
+        if src_excl_rule and not force_retranslate:
+            entry = self.project_store.upsert_entry(
+                original,
+                "",
+                status=STATUS_SKIPPED,
+                source=source,
+                quality_note=f"命中原文排除规则: {src_excl_rule}",
             )
             return TranslationOutcome(entry, original, from_cache=True, ok=True)
 
@@ -306,9 +362,16 @@ class TranslationPipeline:
                 return TranslationOutcome(existing, original, from_cache=True, ok=True)
             if existing.locked or existing.status in (STATUS_EDITED, STATUS_TRANSLATED):
                 if existing.translation:
-                    if source == "xuat_live" and existing.id:
-                        existing = self.project_store.mark_live_seen(existing.id) or existing
-                    return TranslationOutcome(existing, existing.translation, from_cache=True, ok=True)
+                    # Bypass polluted non-locked AI translations matching user output exclusion rules
+                    polluted = (
+                        not existing.locked
+                        and existing.status == STATUS_TRANSLATED
+                        and excl.match_output(original, existing.translation) is not None
+                    )
+                    if not polluted:
+                        if source == "xuat_live" and existing.id:
+                            existing = self.project_store.mark_live_seen(existing.id) or existing
+                        return TranslationOutcome(existing, existing.translation, from_cache=True, ok=True)
 
         ctx = context if context is not None else self.project_store.load_context()
         matcher = self._resolve_matcher(ctx, glossary, glossary_matcher)
@@ -333,7 +396,7 @@ class TranslationPipeline:
 
         # 5. Context-safe cross-game global memory
         if not force_retranslate:
-            mem_hit = self._try_safe_memory_hit(original, matcher)
+            mem_hit = self._try_safe_memory_hit(original, matcher, excl)
             if mem_hit:
                 entry = self.project_store.upsert_entry(
                     original, mem_hit, status=STATUS_TRANSLATED, source=source, quality_note=""
@@ -350,6 +413,7 @@ class TranslationPipeline:
         hits = matcher.match(original, limit=10)
         masked_src, outer_tags, frozen_tokens = protect_inline_markup(original)
         short_ui = is_short_ui_button(original)
+        is_hymt = is_hy_mt_model(client.model)
 
         candidate = ""
         last_check = None
@@ -365,6 +429,7 @@ class TranslationPipeline:
                 fix_hint=current_hint,
                 prev_originals=prev_originals,
                 short_ui=short_ui,
+                minimal_mode=(attempt > 0 and is_hymt),
             )
             temp = base_temp if attempt == 0 else max(0.1, base_temp * 0.5)
             is_live_fast = (source == "xuat_live")
@@ -378,7 +443,7 @@ class TranslationPipeline:
             cleaned = clean_model_output(res.content)
             unmasked = restore_inline_markup(cleaned, outer_tags, frozen_tokens)
             candidate = apply_quote_style(restore_missing_tags(original, unmasked), self.quote_style)
-            last_check = check_translation_quality(original, candidate)
+            last_check = check_translation_quality(original, candidate, exclusion_matcher=excl)
             if last_check.passed:
                 break
             current_hint = f"上次译文存在问题（{last_check.note}），请严格修正并只输出准确中文译文。"
@@ -406,7 +471,8 @@ class TranslationPipeline:
             quality_note=note,
             preserve_locked=not force_retranslate,
         )
-        return TranslationOutcome(entry, candidate or original, from_cache=False, ok=False, note=note)
+        # Never push failed/corrupted/prompt-leaked translations into the running game; fall back to original!
+        return TranslationOutcome(entry, original, from_cache=False, ok=False, note=note)
 
     def translate_batch_cloud(
         self,
@@ -417,6 +483,7 @@ class TranslationPipeline:
         context: GameContext | None = None,
         glossary: list[GlossaryItem] | None = None,
         glossary_matcher: GlossaryMatcher | None = None,
+        exclusion_matcher: ExclusionMatcher | None = None,
         max_items_per_batch: int = 15,
         max_chars_per_batch: int = 1600,
         max_workers: int = 1,
@@ -429,6 +496,7 @@ class TranslationPipeline:
         out_lock = threading.Lock()
         ctx = context if context is not None else self.project_store.load_context()
         matcher = self._resolve_matcher(ctx, glossary, glossary_matcher)
+        excl = self._resolve_exclusion_matcher(exclusion_matcher)
         need_llm: list[Entry] = []
 
         def _record(oc: TranslationOutcome) -> None:
@@ -437,7 +505,7 @@ class TranslationPipeline:
                 if on_item:
                     on_item(oc)
 
-        # Step 1: Resolve zero-token local hits first (respecting project glossary priority)
+        # Step 1: Resolve zero-token local hits first (respecting project glossary & exclusion rules)
         for entry in entries:
             if is_cancelled and is_cancelled():
                 return outcomes
@@ -446,14 +514,31 @@ class TranslationPipeline:
                 upd = self.project_store.upsert_entry(orig, orig, status=STATUS_SKIPPED, source=entry.source)
                 _record(TranslationOutcome(upd, orig, from_cache=True, ok=True))
                 continue
+            src_excl = excl.match_source(orig)
+            if src_excl and not force_retranslate:
+                upd = self.project_store.upsert_entry(
+                    orig,
+                    "",
+                    status=STATUS_SKIPPED,
+                    source=entry.source,
+                    quality_note=f"命中原文排除规则: {src_excl}",
+                )
+                _record(TranslationOutcome(upd, orig, from_cache=True, ok=True))
+                continue
             if not force_retranslate:
                 existing = self.project_store.get_by_original(orig)
                 if existing and existing.status == STATUS_SKIPPED:
                     _record(TranslationOutcome(existing, orig, from_cache=True, ok=True))
                     continue
                 if existing and (existing.locked or existing.status in (STATUS_EDITED, STATUS_TRANSLATED)) and existing.translation:
-                    _record(TranslationOutcome(existing, existing.translation, from_cache=True, ok=True))
-                    continue
+                    polluted = (
+                        not existing.locked
+                        and existing.status == STATUS_TRANSLATED
+                        and excl.match_output(orig, existing.translation) is not None
+                    )
+                    if not polluted:
+                        _record(TranslationOutcome(existing, existing.translation, from_cache=True, ok=True))
+                        continue
                 exact_term = matcher.exact_project_lookup(orig)
                 if exact_term:
                     upd = self.project_store.upsert_entry(orig, exact_term, status=STATUS_TRANSLATED, source=entry.source, quality_note="")
@@ -464,7 +549,7 @@ class TranslationPipeline:
                     upd = self.project_store.upsert_entry(orig, builtin, status=STATUS_TRANSLATED, source=entry.source, quality_note="")
                     _record(TranslationOutcome(upd, builtin, from_cache=True, ok=True))
                     continue
-                mem_hit = self._try_safe_memory_hit(orig, matcher)
+                mem_hit = self._try_safe_memory_hit(orig, matcher, excl)
                 if mem_hit:
                     upd = self.project_store.upsert_entry(orig, mem_hit, status=STATUS_TRANSLATED, source=entry.source, quality_note="")
                     _record(TranslationOutcome(upd, mem_hit, from_cache=True, ok=True))
@@ -504,6 +589,7 @@ class TranslationPipeline:
                     context=ctx,
                     glossary=glossary,
                     glossary_matcher=matcher,
+                    exclusion_matcher=excl,
                 )
                 _record(oc)
                 return
@@ -541,7 +627,7 @@ class TranslationPipeline:
                 if isinstance(raw_tr, str) and raw_tr.strip():
                     unmasked = restore_inline_markup(clean_model_output(raw_tr), outer_tags, frozen_tokens)
                     candidate = apply_quote_style(restore_missing_tags(e.original, unmasked), self.quote_style)
-                    if check_translation_quality(e.original, candidate).passed:
+                    if check_translation_quality(e.original, candidate, exclusion_matcher=excl).passed:
                         upd = self.project_store.upsert_entry(
                             e.original,
                             candidate,
@@ -565,6 +651,7 @@ class TranslationPipeline:
                     context=ctx,
                     glossary=glossary,
                     glossary_matcher=matcher,
+                    exclusion_matcher=excl,
                 )
                 _record(oc)
 

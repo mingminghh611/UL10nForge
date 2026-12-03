@@ -13,6 +13,7 @@ from typing import Any
 from ul10n.core.models import (
     AppSettings,
     Entry,
+    ExclusionRules,
     GameContext,
     GameProject,
     GlossaryItem,
@@ -1009,6 +1010,12 @@ class ProjectStore:
 
     def save_context(self, ctx: GameContext) -> None:
         self.set_kv("game_context", ctx.to_dict())
+
+    def load_exclusion_rules(self) -> ExclusionRules:
+        return ExclusionRules.from_dict(self.get_kv("exclusion_rules"))
+
+    def save_exclusion_rules(self, rules: ExclusionRules) -> None:
+        self.set_kv("exclusion_rules", rules.to_dict())
 
     @staticmethod
     def _row_to_entry(row: sqlite3.Row) -> Entry:

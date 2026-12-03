@@ -73,6 +73,141 @@ _VERSION_STRING_RE = re.compile(r"^(?:v|ver\.?|build)\s*\d+(?:\.\d+){1,3}[a-z0-9
 
 # Numbers (supports European thousands like 200.000 and Chinese 万/亿 multipliers)
 _NUM_RE = re.compile(r"(?<![A-Za-z0-9])(\d+(?:[.,]\d+)?)\s*(万|亿|million|billion|k|K)?")
+_FROZEN_TOKEN_RE = re.compile(r"⟦S\d+⟧")
+_LEAKED_FIELD_PREFIX_RE = re.compile(
+    r"^(?:cv|ui|style|translate|translation|notes|按钮|标签|语境|术语|前文|要求|修正)\s*[:：]",
+    re.IGNORECASE,
+)
+_NOISY_CONTEXT_LINE_RE = re.compile(
+    r"^(?:cv|voice|illust|illustration|scenario|ui|style|fps|ver|version)\s*[:：]",
+    re.IGNORECASE,
+)
+_PROMPT_ECHO_MARKERS: tuple[str, ...] = (
+    "translate the following",
+    "translate:",
+    "translation:",
+    "output only",
+    "without explanation",
+    "without additional explanation",
+    "style:",
+    "concise ui button",
+    "game context:",
+    "adjacent lines",
+    "reference the following",
+    "important requirement:",
+    "简洁ui按钮",
+    "按钮/标签",
+    "2-4汉字",
+    "2-4字",
+    "翻译结果：",
+    "译文：",
+    "[来源文件]",
+    "前文(勿译)",
+    "参考上面的信息",
+    "不需要翻译上文",
+    "不要额外解释",
+)
+_OUTPUT_PREFIX_RE = re.compile(
+    r"^(?:译文|翻译|翻译结果|translation|translate|translated|output)\s*[:：]\s*",
+    re.IGNORECASE,
+)
+
+
+class ExclusionMatcher:
+    """Fast pre-compiled matcher for per-project source skip & output pollution rules.
+
+    Each rule is a plain case-insensitive substring by default, or a regex when prefixed with `re:`.
+    """
+
+    __slots__ = ("_source_rules", "_output_rules")
+
+    def __init__(
+        self,
+        source_patterns: Iterable[str] = (),
+        output_patterns: Iterable[str] = (),
+    ) -> None:
+        self._source_rules = self._compile_list(source_patterns)
+        self._output_rules = self._compile_list(output_patterns)
+
+    @staticmethod
+    def _compile_list(patterns: Iterable[str]) -> list[tuple[str, str | None, re.Pattern[str] | None]]:
+        compiled: list[tuple[str, str | None, re.Pattern[str] | None]] = []
+        seen: set[str] = set()
+        for raw in patterns or ():
+            rule = (raw or "").strip()
+            if not rule or rule.startswith("#") or rule.startswith("//"):
+                continue
+            key = rule.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            if rule.lower().startswith("re:"):
+                expr = rule[3:].strip()
+                if not expr:
+                    continue
+                try:
+                    compiled.append((rule, None, re.compile(expr, re.IGNORECASE)))
+                except re.error:
+                    # Fallback to literal match if user enters malformed regex
+                    compiled.append((rule, expr.casefold(), None))
+            else:
+                compiled.append((rule, key, None))
+        return compiled
+
+    @property
+    def is_empty(self) -> bool:
+        return not (self._source_rules or self._output_rules)
+
+    @property
+    def has_source_rules(self) -> bool:
+        return bool(self._source_rules)
+
+    @property
+    def has_output_rules(self) -> bool:
+        return bool(self._output_rules)
+
+    @staticmethod
+    def _match_against(
+        rules: list[tuple[str, str | None, re.Pattern[str] | None]], text: str
+    ) -> str | None:
+        if not rules or not text:
+            return None
+        low = text.casefold()
+        for label, needle, pat in rules:
+            if pat is not None:
+                if pat.search(text):
+                    return label
+            elif needle and needle in low:
+                return label
+        return None
+
+    def match_source(self, original: str) -> str | None:
+        """Return matched rule label if `original` should be skipped from translation."""
+        return self._match_against(self._source_rules, original or "")
+
+    def match_output(self, original: str, translation: str) -> str | None:
+        """Return matched rule label if `translation` contains excluded pollution absent from `original`."""
+        if not self._output_rules or not translation:
+            return None
+        src = original or ""
+        src_low = src.casefold()
+        tr = translation
+        tr_low = tr.casefold()
+        for label, needle, pat in self._output_rules:
+            if pat is not None:
+                if pat.search(tr) and not pat.search(src):
+                    return label
+            elif needle and needle in tr_low and needle not in src_low:
+                return label
+        return None
+
+
+def is_noisy_context_line(text: str) -> bool:
+    """Return True for credits/metadata/label lines (e.g. `CV: あきら`) that must never pollute dialogue context."""
+    s = (text or "").strip()
+    if not s:
+        return True
+    return bool(_NOISY_CONTEXT_LINE_RE.match(s))
 
 
 def is_translatable(text: str) -> bool:
@@ -143,7 +278,12 @@ class QualityCheckResult:
         return "; ".join(self.reasons)
 
 
-def check_translation_quality(original: str, translation: str) -> QualityCheckResult:
+def check_translation_quality(
+    original: str,
+    translation: str,
+    *,
+    exclusion_matcher: ExclusionMatcher | None = None,
+) -> QualityCheckResult:
     """Run fast deterministic quality checks on a translation candidate."""
     reasons: list[str] = []
     src = (original or "").strip()
@@ -152,7 +292,7 @@ def check_translation_quality(original: str, translation: str) -> QualityCheckRe
     if not tr:
         return QualityCheckResult(False, ("译文为空",))
 
-    # 1. Placeholder preservation
+    # 1. Placeholder preservation & hallucinated internal freeze-token guard
     src_ph = extract_placeholders(src)
     if src_ph:
         tr_ph = extract_placeholders(tr)
@@ -161,10 +301,13 @@ def check_translation_quality(original: str, translation: str) -> QualityCheckRe
                 reasons.append(f"占位符缺失: {ph}")
                 break
 
-    # 2. Rich-text tag count, open/close pairing parity & exact attribute integrity (catches <color=黄色>)
+    if _FROZEN_TOKEN_RE.search(tr) and not _FROZEN_TOKEN_RE.search(src):
+        reasons.append("译文包含异常内部标记 ⟦S...⟧")
+
+    # 2. Rich-text tag count, open/close pairing parity, attribute integrity & hallucinated tag guard
     src_tags = extract_tags(src)
+    tr_tags = extract_tags(tr)
     if src_tags:
-        tr_tags = extract_tags(tr)
         if len(tr_tags) < len(src_tags):
             reasons.append("富文本标签丢失")
         else:
@@ -179,6 +322,8 @@ def check_translation_quality(original: str, translation: str) -> QualityCheckRe
                     if tr_tag_low.count(st_low) < sum(1 for x in src_tags if x.casefold() == st_low):
                         reasons.append(f"富文本标签属性被篡改: {st}")
                         break
+    elif tr_tags:
+        reasons.append("译文包含原文不存在的富文本标签")
 
     # 3. Untranslated echo check (for non-trivial Latin/Japanese/Korean/Cyrillic sentences)
     src_plain = _RICHTEXT_TAG_RE.sub("", _PLACEHOLDER_RE.sub("", src)).strip()
@@ -191,11 +336,24 @@ def check_translation_quality(original: str, translation: str) -> QualityCheckRe
         elif not _CJK_RE.search(tr_plain) and len(_LATIN_WORD_RE.findall(src_plain)) >= 2:
             reasons.append("译文缺少中文字符")
 
-    # 4. Suspicious prompt echo / hallucination markers
-    if any(marker in tr for marker in ("Translate the following", "翻译结果：", "译文：", "[来源文件]")):
+    # 4. Suspicious prompt echo / metadata leakage / hallucination markers
+    src_low = src.casefold()
+    tr_low = tr.casefold()
+    if any(marker in tr_low and marker not in src_low for marker in _PROMPT_ECHO_MARKERS):
         reasons.append("疑似包含提示词回显")
     if " || " in tr and "||" not in src:
         reasons.append("译文包含异常分隔符 ||")
+
+    # Single-line source unexpectedly turning into multi-line or metadata-prefixed key/value lines
+    if "\n" not in src:
+        tr_lines = [ln.strip() for ln in tr.splitlines() if ln.strip()]
+        if len(tr_lines) >= 3:
+            reasons.append("译文异常多行（疑似提示词或上下文泄漏）")
+        elif len(tr_lines) >= 2 and any(_LEAKED_FIELD_PREFIX_RE.match(ln) for ln in tr_lines):
+            if ":" not in src and "：" not in src:
+                reasons.append("译文包含异常字段前缀（疑似提示词泄漏）")
+        elif (":" not in src and "：" not in src) and _LEAKED_FIELD_PREFIX_RE.match(tr):
+            reasons.append("译文包含异常字段前缀（疑似提示词泄漏）")
 
     # 5. Severe length runaway (model hallucinating/looping)
     if len(src) >= 10 and len(tr) > max(len(src) * 4, 240):
@@ -216,17 +374,24 @@ def check_translation_quality(original: str, translation: str) -> QualityCheckRe
                     reasons.append(f"数值丢失: {int(num) if num.is_integer() else num}")
                     break
 
+    # 7. User-configured per-project output exclusion rules
+    if exclusion_matcher is not None:
+        excl_hit = exclusion_matcher.match_output(src, tr)
+        if excl_hit:
+            reasons.append(f"命中译文排除规则: {excl_hit}")
+
     return QualityCheckResult(not reasons, tuple(reasons))
 
 
 def clean_model_output(text: str) -> str:
     """Strip common model wrapper noise (think blocks, quotes, markdown fences, prefixes, || echoes)."""
     s = re.sub(r"<think>.*?</think>", "", (text or ""), flags=re.S | re.I).strip()
+    if "<think>" in s.lower() and "</think>" not in s.lower():
+        idx = s.lower().find("<think>")
+        s = s[:idx].strip()
     if s.startswith("```"):
         s = re.sub(r"^```[A-Za-z0-9_-]*\s*|\s*```$", "", s).strip()
-    for prefix in ("译文：", "译文:", "翻译：", "翻译:", "Translation:", "Output:"):
-        if s.startswith(prefix):
-            s = s[len(prefix):].strip()
+    s = _OUTPUT_PREFIX_RE.sub("", s).strip()
     if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "“" and s[-1] == "”")):
         inner = s[1:-1].strip()
         if inner and '"' not in inner:
@@ -453,9 +618,14 @@ def is_short_ui_button(text: str) -> bool:
     if not text or "\n" in text:
         return False
     plain = _RICHTEXT_TAG_RE.sub("", _PLACEHOLDER_RE.sub("", text)).strip()
-    if not plain or len(plain) > 15:
+    if not plain:
         return False
-    if any(p in plain for p in (".", "!", "?", "。", "！", "？", ",", "，")):
+    if any(p in plain for p in (".", "!", "?", "。", "！", "？", ",", "，", "、", "…", ":", "：", "「", "」", "『", "』")):
+        return False
+    if _HAS_CJK_JP_KR_RE.search(plain):
+        # Japanese/Korean/Chinese have no spaces between words; keep strict <=8 char cap
+        return len(plain) <= 8
+    if len(plain) > 15:
         return False
     words = plain.split()
     return 1 <= len(words) <= 2

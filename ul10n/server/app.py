@@ -173,6 +173,12 @@ class ImportBundleReq(BaseModel):
     bundle: dict[str, Any]
 
 
+class ExclusionRulesReq(BaseModel):
+    source_patterns: list[str] | str = []
+    output_patterns: list[str] | str = []
+    apply_existing: bool = True
+
+
 def _mask_key(key: str) -> str:
     k = (key or "").strip()
     if not k:
@@ -336,8 +342,9 @@ def create_app(
         return scratch.id
 
     def _try_fast_xuat_hit(pid: str, text: str, cfg: AppSettings) -> tuple[bool, str]:
-        """Sub-millisecond zero-LLM resolution for cached, glossary, builtin, or safe memory hits."""
+        """Sub-millisecond zero-LLM resolution for cached, excluded, glossary, builtin, or safe memory hits."""
         store = svc.project_store(pid)
+        excl = svc.get_live_exclusion_matcher(pid)
 
         # 1. O(1) hot in-memory entry cache -> fallback SQLite lookup
         existing = svc.get_cached_entry(pid, text)
@@ -346,26 +353,55 @@ def create_app(
             if existing is not None:
                 svc.put_cached_entry(pid, existing)
 
+        # 1a. Per-project source exclusion short-circuit (unless user explicitly locked a manual edit)
+        src_excl_rule = excl.match_source(text)
+        if src_excl_rule and not (existing and existing.locked and existing.status == STATUS_EDITED):
+            if not existing or existing.status != STATUS_SKIPPED:
+                skip_entry = store.upsert_entry(
+                    text,
+                    "",
+                    status=STATUS_SKIPPED,
+                    source="xuat_live",
+                    quality_note=f"命中原文排除规则: {src_excl_rule}",
+                )
+                svc.put_cached_entry(pid, skip_entry)
+                svc.bus.publish(
+                    "live_entry",
+                    {
+                        "project_id": pid,
+                        "entry": skip_entry.to_dict(),
+                        "stats": store.stats(max_stale_sec=0.5),
+                        "from_cache": True,
+                    },
+                )
+            return True, text
+
         if existing and existing.status == STATUS_SKIPPED:
             return True, text
         if existing and existing.translation and (
             existing.locked or existing.status in (STATUS_EDITED, STATUS_TRANSLATED)
         ):
-            svc.record_live_line(pid, text)
-            if existing.source != "xuat_live" and existing.id:
-                live_entry = store.mark_live_seen(existing.id) or existing
-                svc.put_cached_entry(pid, live_entry)
-                svc.bus.publish(
-                    "live_entry",
-                    {
-                        "project_id": pid,
-                        "entry": live_entry.to_dict(),
-                        "stats": store.stats(max_stale_sec=0.5),
-                        "from_cache": True,
-                    },
-                )
-                return True, live_entry.translation
-            return True, existing.translation
+            polluted = (
+                not existing.locked
+                and existing.status == STATUS_TRANSLATED
+                and excl.match_output(text, existing.translation) is not None
+            )
+            if not polluted:
+                svc.record_live_line(pid, text)
+                if existing.source != "xuat_live" and existing.id:
+                    live_entry = store.mark_live_seen(existing.id) or existing
+                    svc.put_cached_entry(pid, live_entry)
+                    svc.bus.publish(
+                        "live_entry",
+                        {
+                            "project_id": pid,
+                            "entry": live_entry.to_dict(),
+                            "stats": store.stats(max_stale_sec=0.5),
+                            "from_cache": True,
+                        },
+                    )
+                    return True, live_entry.translation
+                return True, existing.translation
 
         # 2. Non-translatable short-circuit
         if not is_translatable(text):
@@ -406,7 +442,9 @@ def create_app(
             mem_entry = svc.global_store.get_memory_entry(text, cfg.target_lang)
             if mem_entry:
                 mem_tr, mem_src = mem_entry
-                if (mem_src == "manual" or is_safe_for_global_memory(text, "ai")) and check_translation_quality(text, mem_tr).passed:
+                if (mem_src == "manual" or is_safe_for_global_memory(text, "ai")) and check_translation_quality(
+                    text, mem_tr, exclusion_matcher=excl
+                ).passed:
                     styled = apply_quote_style(mem_tr, cfg.quote_style)
                     entry = store.upsert_entry(
                         text, styled, status=STATUS_TRANSLATED, source="xuat_live", quality_note=""
@@ -448,6 +486,7 @@ def create_app(
         outcome = None
         try:
             ctx, glossary, matcher = svc.get_live_translation_bundle(pid)
+            excl_matcher = svc.get_live_exclusion_matcher(pid)
             prev_lines = svc.recent_live_lines(pid, exclude=text)
             pipeline = TranslationPipeline(
                 svc.global_store,
@@ -465,6 +504,7 @@ def create_app(
                 context=ctx,
                 glossary=glossary,
                 glossary_matcher=matcher,
+                exclusion_matcher=excl_matcher,
                 prev_originals=prev_lines,
             )
             svc.put_cached_entry(pid, outcome.entry)
@@ -503,7 +543,7 @@ def create_app(
                 "from_cache": outcome.from_cache,
             },
         )
-        return (outcome.translation or "").strip() or text
+        return ((outcome.translation or "").strip() or text) if outcome.ok else text
 
     def _handle_xuat_batch_cloud(project_id: str | None, items: list[str]) -> list[str] | None:
         """Micro-batch 3+ live cache-miss items in ONE cloud JSON call to prevent 429 & cut tokens 80%."""
@@ -542,6 +582,7 @@ def create_app(
         client: LLMClient | None = None
         try:
             ctx, glossary, matcher = svc.get_live_translation_bundle(pid)
+            excl_matcher = svc.get_live_exclusion_matcher(pid)
             pipeline = TranslationPipeline(
                 svc.global_store,
                 store,
@@ -558,6 +599,7 @@ def create_app(
                 context=ctx,
                 glossary=glossary,
                 glossary_matcher=matcher,
+                exclusion_matcher=excl_matcher,
                 max_items_per_batch=12,
                 max_workers=cfg.cloud_concurrency,
             )
@@ -567,7 +609,7 @@ def create_app(
                 svc.record_live_line(pid, oc.entry.original)
                 if oc.ok and not oc.from_cache:
                     any_fresh = True
-                tr_out = (oc.translation or "").strip() or oc.entry.original
+                tr_out = ((oc.translation or "").strip() or oc.entry.original) if oc.ok else oc.entry.original
                 for pos in miss_indices.get(oc.entry.original, ()):
                     resolved[pos] = tr_out
             if any_fresh:
@@ -682,6 +724,7 @@ def create_app(
             "project": p_dict,
             "stats": store.stats(),
             "context": store.load_context().to_dict(),
+            "exclusions": store.load_exclusion_rules().to_dict(),
             "imported": import_stats,
             "diagnostics": diag,
         }
@@ -704,6 +747,7 @@ def create_app(
             "project": p_dict,
             "stats": store.stats(),
             "context": store.load_context().to_dict(),
+            "exclusions": store.load_exclusion_rules().to_dict(),
             "diagnostics": diag,
         }
 
@@ -1176,6 +1220,7 @@ def create_app(
         cfg = svc.settings()
         store = svc.project_store(project_id)
         ctx, glossary, matcher = svc.get_live_translation_bundle(project_id)
+        excl_matcher = svc.get_live_exclusion_matcher(project_id)
         pipeline = TranslationPipeline(
             svc.global_store,
             store,
@@ -1221,6 +1266,7 @@ def create_app(
                 context=ctx,
                 glossary=glossary,
                 glossary_matcher=matcher,
+                exclusion_matcher=excl_matcher,
                 prev_originals=prev_map.get(entry.id or -1),
             )
             svc.put_cached_entry(project_id, oc.entry)
@@ -1261,6 +1307,7 @@ def create_app(
                     context=ctx,
                     glossary=glossary,
                     glossary_matcher=matcher,
+                    exclusion_matcher=excl_matcher,
                     max_workers=workers,
                     is_cancelled=cancel.is_set,
                     on_item=_on_batch_item,
@@ -1741,11 +1788,42 @@ def create_app(
         if svc.overlay is None:
             from ul10n.overlay.hud import InGameOverlayHUD
 
-            hk = svc.settings().overlay_hotkey or "Alt+L"
-            svc.overlay = InGameOverlayHUD(svc, hotkey_label=hk)
+            cfg = svc.settings()
+            hk = cfg.overlay_hotkey or "Alt+L"
+            svc.overlay = InGameOverlayHUD(
+                svc,
+                hotkey_label=hk,
+                show_original=cfg.overlay_show_original,
+            )
             svc.overlay.start()
         visible = svc.overlay.toggle()
-        return {"ok": True, "visible": visible, "hotkey": svc.overlay.hotkey_label}
+        return {
+            "ok": True,
+            "visible": visible,
+            "hotkey": svc.overlay.hotkey_label,
+            "show_original": getattr(svc.overlay, "show_original", True),
+        }
+
+    # ── Content Exclusion Rules (Per-Project) ─────────────────────────────
+
+    @app.get("/api/projects/{project_id}/exclusions")
+    async def get_project_exclusions(project_id: str):
+        if not svc.global_store.get_project(project_id):
+            raise HTTPException(status_code=404, detail="项目不存在")
+        return {"rules": svc.get_exclusion_rules(project_id).to_dict()}
+
+    @app.put("/api/projects/{project_id}/exclusions")
+    async def save_project_exclusions(project_id: str, req: ExclusionRulesReq):
+        if not svc.global_store.get_project(project_id):
+            raise HTTPException(status_code=404, detail="项目不存在")
+        res = await asyncio.to_thread(
+            svc.save_exclusion_rules,
+            project_id,
+            req.source_patterns,
+            req.output_patterns,
+            apply_existing=req.apply_existing,
+        )
+        return {"ok": True, **res}
 
     # ── Context / Glossary / Memory ───────────────────────────────────────
 
@@ -2044,6 +2122,11 @@ def create_app(
         if old.overlay_hotkey != updated.overlay_hotkey and svc.overlay is not None:
             try:
                 svc.overlay.update_hotkey(updated.overlay_hotkey)
+            except Exception:
+                pass
+        if old.overlay_show_original != updated.overlay_show_original and svc.overlay is not None:
+            try:
+                svc.overlay.set_show_original(updated.overlay_show_original)
             except Exception:
                 pass
         if (

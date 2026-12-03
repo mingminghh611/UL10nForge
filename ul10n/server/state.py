@@ -23,6 +23,7 @@ from ul10n.core.hook_deployer import (
 from ul10n.core.models import (
     AppSettings,
     Entry,
+    ExclusionRules,
     GameContext,
     GameProject,
     GlossaryItem,
@@ -31,7 +32,12 @@ from ul10n.core.models import (
     STATUS_SKIPPED,
     STATUS_TRANSLATED,
 )
-from ul10n.core.quality import GlossaryMatcher, detect_source_language
+from ul10n.core.quality import (
+    ExclusionMatcher,
+    GlossaryMatcher,
+    detect_source_language,
+    is_noisy_context_line,
+)
 from ul10n.core.text_scanner import scan_unity_static_texts_detailed
 from ul10n.core.xuat_codec import (
     ExportStats,
@@ -80,9 +86,10 @@ class AppServices:
         self._live_dirty_projects: set[str] = set()
         self._export_locks: dict[str, threading.Lock] = {}
 
-        # Hot in-memory caches: compiled GlossaryMatcher + live entry dict (<0.05ms XUAT hits)
+        # Hot in-memory caches: compiled GlossaryMatcher + ExclusionMatcher + live entry dict (<0.05ms XUAT hits)
         self._live_cache_lock = threading.Lock()
         self._live_ctx_cache: dict[str, tuple[GameContext, list[GlossaryItem], GlossaryMatcher]] = {}
+        self._live_excl_cache: dict[str, tuple[ExclusionRules, ExclusionMatcher]] = {}
         self._live_entry_cache: dict[str, dict[str, Entry]] = {}
         self._live_recent_lines: dict[str, deque[tuple[float, str]]] = {}
         self._legacy_tmp_cache: dict[str, bool] = {}
@@ -154,12 +161,126 @@ class AppServices:
         return ctx, terms
 
     def invalidate_translation_cache(self, project_id: str | None = None) -> None:
-        """Invalidate cached context/glossary matcher (pass None when global glossary changes)."""
+        """Invalidate cached context/glossary/exclusion matchers (pass None when global glossary changes)."""
         with self._live_cache_lock:
             if project_id is None:
                 self._live_ctx_cache.clear()
+                self._live_excl_cache.clear()
             else:
                 self._live_ctx_cache.pop(project_id, None)
+                self._live_excl_cache.pop(project_id, None)
+
+    def get_live_exclusion_matcher(self, project_id: str) -> ExclusionMatcher:
+        """Return pre-compiled per-project ExclusionMatcher in <0.02ms."""
+        with self._live_cache_lock:
+            cached = self._live_excl_cache.get(project_id)
+            if cached is not None:
+                return cached[1]
+        rules = self.project_store(project_id).load_exclusion_rules()
+        matcher = ExclusionMatcher(rules.source_patterns, rules.output_patterns)
+        with self._live_cache_lock:
+            self._live_excl_cache[project_id] = (rules, matcher)
+        return matcher
+
+    def get_exclusion_rules(self, project_id: str) -> ExclusionRules:
+        return self.project_store(project_id).load_exclusion_rules()
+
+    def save_exclusion_rules(
+        self,
+        project_id: str,
+        source_patterns: list[str] | str,
+        output_patterns: list[str] | str,
+        *,
+        apply_existing: bool = True,
+    ) -> dict[str, Any]:
+        """Persist per-project content exclusion rules and optionally clean existing entries & sync to game."""
+        project = self.global_store.get_project(project_id)
+        if not project:
+            raise FileNotFoundError("未找到该项目")
+        rules = ExclusionRules.from_dict(
+            {"source_patterns": source_patterns, "output_patterns": output_patterns}
+        )
+        store = self.project_store(project_id)
+        store.save_exclusion_rules(rules)
+        matcher = ExclusionMatcher(rules.source_patterns, rules.output_patterns)
+        with self._live_cache_lock:
+            self._live_excl_cache[project_id] = (rules, matcher)
+
+        source_skipped = 0
+        output_cleaned = 0
+        if apply_existing and not matcher.is_empty:
+            for e in store.all_entries():
+                if e.id is None:
+                    continue
+                if e.locked and e.status == STATUS_EDITED:
+                    continue
+                src_hit = matcher.match_source(e.original)
+                if src_hit:
+                    if e.status != STATUS_SKIPPED or (e.translation or "").strip():
+                        store.update_entry_by_id(
+                            e.id,
+                            translation="",
+                            status=STATUS_SKIPPED,
+                            locked=False,
+                            quality_note=f"命中原文排除规则: {src_hit}",
+                            review_level="",
+                            review_reason="",
+                        )
+                        source_skipped += 1
+                    continue
+                if (
+                    e.status in (STATUS_TRANSLATED, "flagged", "failed")
+                    and not e.locked
+                    and (e.translation or "").strip()
+                ):
+                    out_hit = matcher.match_output(e.original, e.translation)
+                    if out_hit:
+                        store.update_entry_by_id(
+                            e.id,
+                            translation="",
+                            status=STATUS_PENDING,
+                            locked=False,
+                            quality_note=f"已按译文排除规则清理: {out_hit}",
+                            review_level="",
+                            review_reason="",
+                        )
+                        output_cleaned += 1
+
+        if source_skipped or output_cleaned:
+            self.invalidate_entry_cache(project_id)
+            self._sync_xuat_if_enabled(project)
+        else:
+            self.invalidate_entry_cache(project_id)
+
+        return {
+            "rules": rules.to_dict(),
+            "source_skipped": source_skipped,
+            "output_cleaned": output_cleaned,
+            "stats": store.stats(),
+        }
+
+    def add_exclusion_pattern(
+        self,
+        project_id: str,
+        pattern: str,
+        *,
+        target: str = "source",
+        apply_existing: bool = True,
+    ) -> dict[str, Any]:
+        """Append one exclusion pattern (`source` or `output`) and apply immediately."""
+        p = (pattern or "").strip()
+        if not p:
+            raise ValueError("排除内容不能为空")
+        cur = self.get_exclusion_rules(project_id)
+        src_list = list(cur.source_patterns)
+        out_list = list(cur.output_patterns)
+        if target == "output":
+            out_list.append(p)
+        else:
+            src_list.append(p)
+        return self.save_exclusion_rules(
+            project_id, src_list, out_list, apply_existing=apply_existing
+        )
 
     def get_cached_entry(self, project_id: str, original: str) -> Entry | None:
         with self._live_cache_lock:
@@ -183,9 +304,9 @@ class AppServices:
                 self._live_entry_cache.pop(project_id, None)
 
     def record_live_line(self, project_id: str, original: str) -> None:
-        """Record dialogue-like live lines with timestamp (skips noisy short menu buttons)."""
+        """Record dialogue-like live lines with timestamp (skips noisy short menu buttons & CV/metadata lines)."""
         text = (original or "").strip()
-        if not text:
+        if not text or is_noisy_context_line(text):
             return
         # Filter out ultra-short UI buttons ("Back", "Settings", "Audio") so menu clicks never pollute dialogue context
         looks_dialogue = len(text) >= 14 or any(p in text for p in (".", "!", "?", "。", "！", "？", ",", "，"))
@@ -643,6 +764,7 @@ class AppServices:
             return None, False, "条目不存在"
         cfg = self.settings()
         ctx, glossary, matcher = self.get_live_translation_bundle(project_id)
+        excl_matcher = self.get_live_exclusion_matcher(project_id)
         pipeline = TranslationPipeline(
             self.global_store,
             store,
@@ -662,6 +784,7 @@ class AppServices:
                 context=ctx,
                 glossary=glossary,
                 glossary_matcher=matcher,
+                exclusion_matcher=excl_matcher,
             )
         finally:
             client.close()
@@ -691,6 +814,7 @@ class AppServices:
             "source_lang": project.source_lang,
             "exported_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "context": store.load_context().to_dict(),
+            "exclusion_rules": store.load_exclusion_rules().to_dict(),
             "glossary": [
                 {
                     "term": g.term,
@@ -757,6 +881,18 @@ class AppServices:
             tr = str(item.get("translation") or "")
             if orig and tr:
                 pairs.append((orig, tr))
+
+        raw_excl = payload.get("exclusion_rules")
+        if isinstance(raw_excl, dict):
+            cur_excl = store.load_exclusion_rules()
+            inc_excl = ExclusionRules.from_dict(raw_excl)
+            merged_excl = ExclusionRules.from_dict(
+                {
+                    "source_patterns": cur_excl.source_patterns + inc_excl.source_patterns,
+                    "output_patterns": cur_excl.output_patterns + inc_excl.output_patterns,
+                }
+            )
+            store.save_exclusion_rules(merged_excl)
 
         entry_res = store.bulk_import_pairs(pairs, source="xuat_import")
         self.invalidate_translation_cache(project_id)

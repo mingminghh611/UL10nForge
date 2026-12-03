@@ -52,8 +52,13 @@ def main() -> None:
     if not args.no_overlay:
         from ul10n.overlay.hud import InGameOverlayHUD
 
-        hk = app.state.services.settings().overlay_hotkey or "Alt+L"
-        overlay = InGameOverlayHUD(app.state.services, hotkey_label=hk)
+        cfg = app.state.services.settings()
+        hk = cfg.overlay_hotkey or "Alt+L"
+        overlay = InGameOverlayHUD(
+            app.state.services,
+            hotkey_label=hk,
+            show_original=cfg.overlay_show_original,
+        )
         app.state.services.overlay = overlay
         overlay.start()
     uvicorn.run(app, host=args.host, port=port, log_level="warning")

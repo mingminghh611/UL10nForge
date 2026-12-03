@@ -20,6 +20,15 @@ _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _VERSIONED_API_SUFFIX_RE = re.compile(r"/(?:v\d+(?:beta|alpha)?(?:/openai)?|openai)$", re.IGNORECASE)
 _INVISIBLE_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\u200b-\u200f\ufeff]")
 _SOCKS_SCHEMES = ("socks://", "socks4://", "socks4a://", "socks5://", "socks5h://")
+_FIXED_TEMP_ERR_RE = re.compile(r"only\s+([0-9]+(?:\.[0-9]+)?)\s+is\s+allowed", re.IGNORECASE)
+_KIMI_FIXED_TEMP_MODEL_RE = re.compile(
+    r"(?:^|[/:\-_])kimi-k(?:2\.[5-9]|2-thinking|3(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+_KIMI_THINKING_TOGGLE_MODEL_RE = re.compile(
+    r"(?:^|[/:\-_])kimi-k(?:2\.[5-9]|3(?:\.\d+)?)",
+    re.IGNORECASE,
+)
 
 CLOUD_PROVIDER_PRESETS: tuple[dict[str, str], ...] = (
     {
@@ -29,6 +38,14 @@ CLOUD_PROVIDER_PRESETS: tuple[dict[str, str], ...] = (
         "model": "deepseek-chat",
         "reason_model": "deepseek-chat",
         "hint": "高性价比首选，自动命中前缀缓存",
+    },
+    {
+        "id": "moonshot",
+        "name": "Kimi / 月之暗面 Moonshot",
+        "base_url": "https://api.moonshot.cn/v1",
+        "model": "kimi-k2.5",
+        "reason_model": "kimi-k2.5",
+        "hint": "支持 Kimi K2.5 / K2.6 / K3 系列，已自动兼容固定温度与思考开关",
     },
     {
         "id": "siliconflow",
@@ -342,6 +359,16 @@ def is_hy_mt_model(model_name: str) -> bool:
     return "hy-mt" in low or "hymt" in low
 
 
+def is_kimi_fixed_temp_model(model_name: str) -> bool:
+    """Return True for Kimi K2.5/K2.6/K3/thinking models whose temperature is fixed by Moonshot API."""
+    return bool(_KIMI_FIXED_TEMP_MODEL_RE.search((model_name or "").strip()))
+
+
+def is_kimi_thinking_toggle_model(model_name: str) -> bool:
+    """Return True for Kimi models that support `thinking: {'type': 'disabled'}` for fast translation."""
+    return bool(_KIMI_THINKING_TOGGLE_MODEL_RE.search((model_name or "").strip()))
+
+
 def strip_thinking_blocks(text: str) -> str:
     """Remove <think>...</think> blocks emitted by reasoning models before JSON extraction."""
     s = _THINK_BLOCK_RE.sub("", text or "")
@@ -461,6 +488,12 @@ class LLMClient:
         self.max_retries = (3 if self.is_cloud else 2) if max_retries is None else max_retries
         self._usage_lock = threading.Lock()
         self._client_lock = threading.Lock()
+        self._compat_lock = threading.Lock()
+        self._omit_temperature = is_kimi_fixed_temp_model(self.model)
+        self._fixed_temperature: float | None = None
+        self._use_max_completion_tokens = False
+        self._auto_disable_thinking = is_kimi_thinking_toggle_model(self.model)
+        self._disable_thinking_unsupported = False
         self.max_concurrency = max(0, int(max_concurrency or 0))
         self._semaphore = threading.BoundedSemaphore(self.max_concurrency) if self.max_concurrency > 0 else None
         self.total_prompt_tokens = 0
@@ -517,24 +550,77 @@ class LLMClient:
         payload: dict[str, Any],
         max_tokens: int,
     ) -> tuple[httpx.Response, dict[str, Any]]:
-        """Send POST and auto-adapt HTTP 400 parameter incompatibilities (max_completion_tokens / temperature)."""
+        """Send POST and auto-adapt HTTP 400 parameter incompatibilities (Kimi fixed temp / thinking / max_completion_tokens)."""
         cur_payload = dict(payload)
         resp = cli.post(self.url, headers=headers, json=cur_payload)
         if resp.status_code != 400:
             return resp, cur_payload
 
-        body_low = (resp.text or "").lower()
-        mutated = False
-        if "max_tokens" in body_low and "max_completion_tokens" in body_low and "max_tokens" in cur_payload:
-            cur_payload["max_completion_tokens"] = cur_payload.pop("max_tokens", max_tokens)
-            cur_payload.pop("temperature", None)
-            mutated = True
-        elif "temperature" in body_low and "temperature" in cur_payload:
-            cur_payload.pop("temperature", None)
-            mutated = True
+        tried_omit_temp = "temperature" not in cur_payload
+        tried_fixed_temp = False
 
-        if mutated:
+        for _ in range(4):
+            if resp.status_code != 400:
+                break
+            raw_body = resp.text or ""
+            body_low = raw_body.lower()
+            mutated = False
+
+            if "max_tokens" in body_low and "max_completion_tokens" in body_low and "max_tokens" in cur_payload:
+                cur_payload["max_completion_tokens"] = cur_payload.pop("max_tokens", max_tokens)
+                cur_payload.pop("temperature", None)
+                tried_omit_temp = True
+                with self._compat_lock:
+                    self._use_max_completion_tokens = True
+                    self._omit_temperature = True
+                mutated = True
+            elif "thinking" in cur_payload and any(
+                kw in body_low for kw in ("thinking", "unknown", "extra", "unrecognized", "not allowed", "unsupported")
+            ):
+                cur_payload.pop("thinking", None)
+                with self._compat_lock:
+                    self._disable_thinking_unsupported = True
+                mutated = True
+            elif "temperature" in body_low:
+                m_allowed = _FIXED_TEMP_ERR_RE.search(raw_body)
+                allowed_temp: float | None = None
+                if m_allowed:
+                    try:
+                        allowed_temp = float(m_allowed.group(1))
+                    except ValueError:
+                        allowed_temp = None
+
+                if "temperature" in cur_payload and not tried_omit_temp:
+                    # Per Kimi/OpenAI docs: omit fixed parameter first instead of passing explicitly
+                    cur_payload.pop("temperature", None)
+                    tried_omit_temp = True
+                    with self._compat_lock:
+                        self._omit_temperature = True
+                    mutated = True
+                elif allowed_temp is not None and not tried_fixed_temp:
+                    # Fallback for gateways/relays that require the fixed value explicitly (e.g. only 1 is allowed)
+                    cur_payload["temperature"] = allowed_temp
+                    tried_fixed_temp = True
+                    with self._compat_lock:
+                        self._omit_temperature = False
+                        self._fixed_temperature = allowed_temp
+                    mutated = True
+                elif "temperature" in cur_payload:
+                    cur_payload.pop("temperature", None)
+                    with self._compat_lock:
+                        self._omit_temperature = True
+                    mutated = True
+            else:
+                for fixed_key in ("top_p", "presence_penalty", "frequency_penalty", "n"):
+                    if fixed_key in cur_payload and fixed_key in body_low:
+                        cur_payload.pop(fixed_key, None)
+                        mutated = True
+                        break
+
+            if not mutated:
+                break
             resp = cli.post(self.url, headers=headers, json=cur_payload)
+
         return resp, cur_payload
 
     def chat(
@@ -566,12 +652,23 @@ class LLMClient:
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
+        with self._compat_lock:
+            omit_temp = self._omit_temperature
+            fixed_temp = self._fixed_temperature
+            use_mct = self._use_max_completion_tokens
+            auto_no_think = self._auto_disable_thinking and not self._disable_thinking_unsupported
+
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
         }
+        if fixed_temp is not None:
+            payload["temperature"] = fixed_temp
+        elif not omit_temp:
+            payload["temperature"] = temperature
+        payload["max_completion_tokens" if use_mct else "max_tokens"] = max_tokens
+        if auto_no_think:
+            payload["thinking"] = {"type": "disabled"}
         if extra:
             payload.update(extra)
 

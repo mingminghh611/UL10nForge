@@ -91,6 +91,48 @@ class GlossaryItem:
         return asdict(self)
 
 
+def _normalize_pattern_lines(raw: Any) -> list[str]:
+    items: list[str] = []
+    if isinstance(raw, str):
+        raw_list = raw.splitlines()
+    elif isinstance(raw, (list, tuple)):
+        raw_list = [str(x) for x in raw]
+    else:
+        raw_list = []
+    seen: set[str] = set()
+    for line in raw_list:
+        s = line.strip()
+        if not s or s.startswith("#") or s.startswith("//"):
+            continue
+        key = s.casefold()
+        if key not in seen:
+            seen.add(key)
+            items.append(s)
+    return items[:200]
+
+
+@dataclass
+class ExclusionRules:
+    """Per-project content exclusion rules: skip matching source texts & reject polluted outputs."""
+    source_patterns: list[str] = field(default_factory=list)
+    output_patterns: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source_patterns": list(self.source_patterns),
+            "output_patterns": list(self.output_patterns),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> ExclusionRules:
+        if not isinstance(data, dict):
+            return cls()
+        return cls(
+            source_patterns=_normalize_pattern_lines(data.get("source_patterns")),
+            output_patterns=_normalize_pattern_lines(data.get("output_patterns")),
+        )
+
+
 @dataclass
 class GameContext:
     """Structured game profile inferred by reasoning model."""
@@ -192,6 +234,7 @@ class AppSettings:
     font_id: str = "notoserif"       # Selected in-game Chinese font (notoserif | lxgwwenkai | fusionpixel)
     quote_style: str = "auto"        # auto | corner (「…」) | curly (“…”)
     overlay_hotkey: str = "Alt+L"    # Global in-game HUD toggle hotkey
+    overlay_show_original: bool = True  # Show original text pane & column in live floating HUD
     cloud_concurrency: int = DEFAULT_CLOUD_CONCURRENCY  # 1..20 (recommended: 5)
     local_concurrency: int = DEFAULT_LOCAL_CONCURRENCY  # 1..5  (recommended: 2)
     translate_role: RoleEndpointConfig = field(
@@ -213,6 +256,7 @@ class AppSettings:
             "font_id": self.font_id,
             "quote_style": self.quote_style,
             "overlay_hotkey": self.overlay_hotkey,
+            "overlay_show_original": bool(self.overlay_show_original),
             "cloud_concurrency": normalize_cloud_concurrency(self.cloud_concurrency),
             "local_concurrency": normalize_local_concurrency(self.local_concurrency),
             "translate_role": self.translate_role.to_dict(),
@@ -237,6 +281,7 @@ class AppSettings:
             font_id=str(data.get("font_id", "notoserif") or "notoserif"),
             quote_style=quote_style,
             overlay_hotkey=str(data.get("overlay_hotkey", "Alt+L") or "Alt+L").strip() or "Alt+L",
+            overlay_show_original=bool(data.get("overlay_show_original", True)),
             cloud_concurrency=normalize_cloud_concurrency(data.get("cloud_concurrency", DEFAULT_CLOUD_CONCURRENCY)),
             local_concurrency=normalize_local_concurrency(data.get("local_concurrency", DEFAULT_LOCAL_CONCURRENCY)),
             translate_role=RoleEndpointConfig.from_dict(data.get("translate_role")),

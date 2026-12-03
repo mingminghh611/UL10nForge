@@ -6,6 +6,7 @@ const state = {
   project: null,
   stats: null,
   context: null,
+  exclusions: { source_patterns: [], output_patterns: [] },
   settings: null,
   fonts: [],
   presets: [],
@@ -430,14 +431,25 @@ async function selectProject(projectId) {
   state.project = data.project;
   state.stats = data.stats;
   state.context = data.context;
+  state.exclusions = data.exclusions || { source_patterns: [], output_patterns: [] };
   state.liveFeed = recent.entries || [];
   state.editor.offset = 0;
   state.editor.selected.clear();
   state.glossaryImpact = null;
   renderGlossaryImpactBanner();
+  renderExclusionBadge();
   renderProjectSelector();
   renderWorkbench();
   switchTab(state.tab);
+}
+
+function renderExclusionBadge() {
+  const badge = $("#cnt-exclusions");
+  if (!badge) return;
+  const ex = state.exclusions || {};
+  const cnt = (ex.source_patterns?.length || 0) + (ex.output_patterns?.length || 0);
+  badge.textContent = String(cnt);
+  badge.hidden = cnt <= 0;
 }
 
 function renderWorkbench() {
@@ -1400,6 +1412,8 @@ function renderSettings() {
   $("#chk-sound-effects").checked = s.sound_effects !== false;
   const hkSel = $("#sel-overlay-hotkey");
   if (hkSel) hkSel.value = s.overlay_hotkey || "Alt+L";
+  const showOrigChk = $("#chk-overlay-show-original");
+  if (showOrigChk) showOrigChk.checked = s.overlay_show_original !== false;
   const cloudConcSel = $("#sel-cloud-concurrency");
   if (cloudConcSel) cloudConcSel.value = String(s.cloud_concurrency || 5);
   const localConcSel = $("#sel-local-concurrency");
@@ -1426,6 +1440,9 @@ async function saveSettingsFromUI({ silent = false } = {}) {
   const theme = $("#seg-theme button.active")?.dataset.val || "dark";
   const quote_style = $("#seg-quote-style button.active")?.dataset.val || "auto";
   const overlay_hotkey = $("#sel-overlay-hotkey")?.value || "Alt+L";
+  const overlay_show_original = $("#chk-overlay-show-original")
+    ? Boolean($("#chk-overlay-show-original").checked)
+    : true;
   const cloud_concurrency = Number($("#sel-cloud-concurrency")?.value || 5) || 5;
   const local_concurrency = Number($("#sel-local-concurrency")?.value || 2) || 2;
   const rsUrl = $("#api-rs-url").value.trim();
@@ -1440,6 +1457,7 @@ async function saveSettingsFromUI({ silent = false } = {}) {
     hardware_mode,
     quote_style,
     overlay_hotkey,
+    overlay_show_original,
     cloud_concurrency,
     local_concurrency,
     disable_reasoning: $("#chk-disable-reasoning").checked,
@@ -1614,6 +1632,7 @@ function openCmdPalette() {
       },
       { label: "导出文本、便携工程包 (.ul10n.json) 与离线补丁", run: () => openModal("modal-export") },
       { label: `呼出 / 隐藏游戏内悬浮编辑窗 (${hk})`, run: () => $("#btn-toggle-overlay").click() },
+      { label: "管理当前游戏内容排除规则", run: () => $("#btn-open-exclusions")?.click() },
       { label: "批量查找替换译文", run: () => openModal("modal-replace") },
       { label: "启动当前游戏（自动接入并同步最新词典）", run: () => $("#btn-launch-game").click() },
       { label: "扫描安全静态文本", run: () => $("#btn-scan-texts").click() },
@@ -1749,6 +1768,19 @@ function bindEvents() {
     sfx.toggle(enabled);
     if (state.settings) state.settings.auto_sync_xuat = enabled;
     await api("/api/settings", { method: "PUT", body: { auto_sync_xuat: enabled } }).catch(() => {});
+  });
+
+  $("#chk-overlay-show-original")?.addEventListener("change", async (e) => {
+    const enabled = Boolean(e.target.checked);
+    sfx.toggle(enabled);
+    if (state.settings) state.settings.overlay_show_original = enabled;
+    try {
+      const res = await api("/api/settings", { method: "PUT", body: { overlay_show_original: enabled } });
+      state.settings = res.settings;
+      toast(enabled ? "悬浮窗已开启显示原文" : "悬浮窗已切换为仅译文模式");
+    } catch (err) {
+      toast(err.message, "err");
+    }
   });
 
   $("#sel-cloud-concurrency")?.addEventListener("change", async (e) => {
@@ -2025,6 +2057,56 @@ function bindEvents() {
     a.remove();
     sfx.done();
     toast("正在打包独立离线中文补丁 (.zip)…");
+  });
+
+  // Content Exclusion Rules modal
+  const openExclusionsModal = async () => {
+    if (!state.project) return;
+    try {
+      const res = await api(`/api/projects/${state.project.id}/exclusions`);
+      state.exclusions = res.rules || { source_patterns: [], output_patterns: [] };
+      renderExclusionBadge();
+    } catch {
+      // use cached state
+    }
+    const ex = state.exclusions || { source_patterns: [], output_patterns: [] };
+    $("#excl-source-text").value = (ex.source_patterns || []).join("\n");
+    $("#excl-output-text").value = (ex.output_patterns || []).join("\n");
+    $("#excl-apply-existing").checked = true;
+    openModal("modal-exclusions");
+    $("#excl-source-text").focus();
+  };
+  $("#btn-open-exclusions")?.addEventListener("click", openExclusionsModal);
+
+  $("#btn-confirm-exclusions")?.addEventListener("click", async () => {
+    if (!state.project) return;
+    const btn = $("#btn-confirm-exclusions");
+    btn.disabled = true;
+    try {
+      const res = await api(`/api/projects/${state.project.id}/exclusions`, {
+        method: "PUT",
+        body: {
+          source_patterns: $("#excl-source-text").value,
+          output_patterns: $("#excl-output-text").value,
+          apply_existing: $("#excl-apply-existing").checked,
+        },
+      });
+      state.exclusions = res.rules || { source_patterns: [], output_patterns: [] };
+      if (res.stats) state.stats = res.stats;
+      renderExclusionBadge();
+      renderWorkbench();
+      if (state.tab === "editor") loadEntries();
+      closeModal("modal-exclusions");
+      sfx.save();
+      const notes = [];
+      if (res.source_skipped > 0) notes.push(`跳过 ${res.source_skipped} 条原文`);
+      if (res.output_cleaned > 0) notes.push(`清理 ${res.output_cleaned} 条异常译文`);
+      toast(notes.length ? `排除规则已保存并同步（${notes.join("，")}）` : "内容排除规则已保存");
+    } catch (err) {
+      toast(err.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   // Bulk find & replace

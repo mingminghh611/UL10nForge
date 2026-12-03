@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>UL10nForge · Unity 汉化工作台</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28' fill='none'%3E%3Crect x='2' y='2' width='24' height='24' rx='7' fill='%230d1218' stroke='%2334c794' stroke-width='2'/%3E%3Cpath d='M9 9v6.5a5 5 0 0 0 10 0V9' stroke='%23f1f4f9' stroke-width='2.2' stroke-linecap='round'/%3E%3Ccircle cx='14' cy='10' r='2' fill='%2334c794'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=3.0" />
+  <link rel="stylesheet" href="/static/styles.css?v=1.0.5" />
 </head>
 <body>
   <div class="ambient-glow" aria-hidden="true"></div>
@@ -296,6 +296,7 @@
               <button type="button" data-source="live">实时翻译 <span class="pill-count tabular" data-count="live">0</span></button>
             </div>
             <div class="editor-toolbar-right">
+              <button class="btn btn-ghost btn-sm" id="btn-open-exclusions" title="配置本游戏的原文不翻与异常译文拦截规则">内容排除 <span class="pill-count tabular" id="cnt-exclusions" hidden>0</span></button>
               <button class="btn btn-ghost btn-sm" id="btn-open-replace">查找替换</button>
               <button class="btn btn-ghost btn-sm" id="btn-editor-export">导出</button>
               <button class="btn btn-ghost btn-sm" id="btn-editor-overlay" title="游戏中按快捷键呼出悬浮编辑窗">悬浮窗 (<span class="hud-hk-text">Alt+L</span>)</button>
@@ -622,6 +623,17 @@
 
               <div class="setting-row">
                 <div>
+                  <div class="setting-name">游戏内悬浮窗显示原文</div>
+                  <div class="setting-desc">开启后实时翻译悬浮窗默认展示完整原文对照（悬浮窗顶部也可随时一键切换）</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="chk-overlay-show-original" checked />
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <div class="setting-row">
+                <div>
                   <div class="setting-name">界面轻柔音效</div>
                   <div class="setting-desc">柔和声学微音效反馈，右上角可随时一键静音</div>
                 </div>
@@ -840,6 +852,37 @@
     </div>
   </div>
 
+  <!-- Modal: Content Exclusion Rules -->
+  <div class="modal-backdrop" id="modal-exclusions" hidden>
+    <div class="modal modal-wide">
+      <div class="modal-head">
+        <h3>内容排除规则（当前游戏）</h3>
+        <button class="btn-icon-sm" data-close-modal="modal-exclusions">✕</button>
+      </div>
+      <p class="muted-hint">
+        每行填一条关键词（不区分大小写），或用 <code>re:</code> 开头写正则表达式；以 <code>#</code> 或 <code>//</code> 开头的行会作为注释忽略。
+      </p>
+      <div class="form-stack">
+        <div>
+          <label class="setting-name" for="excl-source-text" style="display:block;margin-bottom:4px">跳过以下原文（不翻译，游戏中保留原文）</label>
+          <textarea id="excl-source-text" class="textarea" rows="4" placeholder="例如：&#10;CV:&#10;re:^DEBUG_"></textarea>
+        </div>
+        <div>
+          <label class="setting-name" for="excl-output-text" style="display:block;margin-bottom:4px">拦截以下异常译文（防止模型输出污染游戏）</label>
+          <textarea id="excl-output-text" class="textarea" rows="4" placeholder="例如：&#10;Style:&#10;⟦S0⟧"></textarea>
+        </div>
+        <label class="inline-check">
+          <input type="checkbox" id="excl-apply-existing" checked />
+          <span>保存时同时清理当前游戏已存在的命中词条并热同步到游戏（保留手动精修词条）</span>
+        </label>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" data-close-modal="modal-exclusions">取消</button>
+        <button class="btn btn-primary" id="btn-confirm-exclusions">保存并应用</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Modal: Clear Project Records -->
   <div class="modal-backdrop" id="modal-clear" hidden>
     <div class="modal">
@@ -893,6 +936,6 @@
   <!-- Toast Container -->
   <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
 
-  <script type="module" src="/static/app.js?v=3.0"></script>
+  <script type="module" src="/static/app.js?v=1.0.5"></script>
 </body>
 </html>

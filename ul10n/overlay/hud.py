@@ -83,10 +83,17 @@ def parse_hotkey_spec(label: str) -> tuple[str, int, int] | None:
 class InGameOverlayHUD:
     """Thread-safe native topmost overlay window with customizable Windows global hotkey."""
 
-    def __init__(self, services: AppServices, hotkey_label: str = "Alt+L") -> None:
+    def __init__(
+        self,
+        services: AppServices,
+        hotkey_label: str = "Alt+L",
+        *,
+        show_original: bool = True,
+    ) -> None:
         self.services = services
         self.hotkey_label = (hotkey_label or "Alt+L").strip() or "Alt+L"
         self._desired_hotkey = self.hotkey_label
+        self._show_original = bool(show_original)
         self._cmd_q: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._ui_thread: threading.Thread | None = None
         self._hk_thread: threading.Thread | None = None
@@ -98,12 +105,21 @@ class InGameOverlayHUD:
         self._recent_live_ids: dict[int, float] = {}
 
     @property
+    def show_original(self) -> bool:
+        return self._show_original
+
+    def set_show_original(self, enabled: bool) -> None:
+        self._show_original = bool(enabled)
+        self._cmd_q.put(("set_show_original", self._show_original))
+
+    @property
     def status(self) -> dict[str, Any]:
         return {
             "enabled": self._started,
             "visible": self._visible,
             "hotkey": self.hotkey_label,
             "hotkey_active": self._hotkey_registered,
+            "show_original": self._show_original,
         }
 
     def start(self) -> None:
@@ -277,17 +293,21 @@ class InGameOverlayHUD:
         ui_state: dict[str, Any] = {
             "filter": "live",       # live | all | flagged
             "translucent": False,
+            "show_original": bool(self._show_original),
+            "follow_latest": True,
             "entries": {},          # iid -> Entry
             "selected_id": None,
+            "latest_top_id": None,
             "loaded_tr": "",
+            "loaded_orig": "",
             "project_id": None,
             "busy": False,
         }
 
         # ── Top Accent Hairline + Header ──────────────────────────────────
-        tk.Frame(root, bg=accent, height=2).pack(fill="x")
+        tk.Frame(root, bg=accent, height=2).pack(side="top", fill="x")
         header = tk.Frame(root, bg=surface, padx=12, pady=9)
-        header.pack(fill="x")
+        header.pack(side="top", fill="x")
         lbl_title = tk.Label(
             header,
             text="实时译文悬浮窗",
@@ -327,9 +347,39 @@ class InGameOverlayHUD:
         )
         btn_alpha.pack(side="right", padx=(0, 6))
 
+        btn_show_orig = tk.Button(
+            header,
+            text="显示原文",
+            bg=accent_soft,
+            fg="#9be5c8",
+            activebackground=accent_soft,
+            activeforeground=fg,
+            relief="flat",
+            padx=8,
+            pady=2,
+            cursor="hand2",
+            font=("Microsoft YaHei UI", 8),
+        )
+        btn_show_orig.pack(side="right", padx=(0, 6))
+
+        btn_follow = tk.Button(
+            header,
+            text="跟随最新",
+            bg=accent_soft,
+            fg="#9be5c8",
+            activebackground=accent_soft,
+            activeforeground=fg,
+            relief="flat",
+            padx=8,
+            pady=2,
+            cursor="hand2",
+            font=("Microsoft YaHei UI", 8),
+        )
+        btn_follow.pack(side="right", padx=(0, 6))
+
         # ── Filter Tabs + Search Row ──────────────────────────────────────
         toolbar = tk.Frame(root, bg=bg, padx=10, pady=8)
-        toolbar.pack(fill="x")
+        toolbar.pack(side="top", fill="x")
 
         tab_frame = tk.Frame(toolbar, bg=bg)
         tab_frame.pack(side="left", padx=(0, 8))
@@ -377,26 +427,83 @@ class InGameOverlayHUD:
         )
         btn_refresh.pack(side="right", padx=(6, 0))
 
-        # ── Entry Table ───────────────────────────────────────────────────
-        list_wrap = tk.Frame(root, bg=bg, padx=10)
-        list_wrap.pack(fill="both", expand=True)
-        tree = ttk.Treeview(
-            list_wrap,
-            columns=("orig", "trans"),
-            show="headings",
-            style="HUD.Treeview",
-            selectmode="browse",
+        # ── Pack Bottom Panels BEFORE Treeview so 125%/150% DPI never clips editor! ──
+        # Quick Inline Glossary Bar (bottom-most)
+        glos_bar = tk.Frame(
+            root,
+            bg=surface,
+            padx=12,
+            pady=8,
+            highlightbackground=border,
+            highlightthickness=1,
         )
-        tree.heading("orig", text="原文（● 表示刚出现）")
-        tree.heading("trans", text="译文")
-        tree.column("orig", width=250, anchor="w")
-        tree.column("trans", width=265, anchor="w")
-        scroll = ttk.Scrollbar(list_wrap, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=scroll.set)
-        tree.pack(side="left", fill="both", expand=True)
-        scroll.pack(side="right", fill="y")
+        glos_bar.pack(side="bottom", fill="x", padx=10, pady=(0, 10))
+        tk.Label(
+            glos_bar,
+            text="顺手存术语（存入后本游戏后续实时翻译立即按此译名统一）：",
+            bg=surface,
+            fg=muted,
+            font=("Microsoft YaHei UI", 8),
+        ).pack(anchor="w", pady=(0, 5))
+        glos_row = tk.Frame(glos_bar, bg=surface)
+        glos_row.pack(fill="x")
+        term_src_var = tk.StringVar()
+        term_dst_var = tk.StringVar()
+        ent_term_src = tk.Entry(
+            glos_row,
+            textvariable=term_src_var,
+            bg=bg,
+            fg=fg,
+            insertbackground=fg,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=border,
+            highlightcolor=accent,
+            font=("Microsoft YaHei UI", 8),
+            width=18,
+        )
+        ent_term_src.pack(side="left", fill="x", expand=True, ipady=3)
+        tk.Label(glos_row, text="=", bg=surface, fg=muted, font=("Microsoft YaHei UI", 9, "bold")).pack(side="left", padx=5)
+        ent_term_dst = tk.Entry(
+            glos_row,
+            textvariable=term_dst_var,
+            bg=bg,
+            fg=fg,
+            insertbackground=fg,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=border,
+            highlightcolor=accent,
+            font=("Microsoft YaHei UI", 8),
+            width=18,
+        )
+        ent_term_dst.pack(side="left", fill="x", expand=True, ipady=3)
+        btn_add_term = tk.Button(
+            glos_row,
+            text="存术语",
+            bg=accent_soft,
+            fg=accent,
+            activebackground=accent,
+            activeforeground="#052118",
+            relief="flat",
+            padx=10,
+            pady=3,
+            cursor="hand2",
+            font=("Microsoft YaHei UI", 8, "bold"),
+        )
+        btn_add_term.pack(side="right", padx=(6, 0))
 
-        # ── Bottom Quick-Edit Card ────────────────────────────────────────
+        lbl_status = tk.Label(
+            glos_bar,
+            text=f"游戏中随时按 {self.hotkey_label} 呼出或收起",
+            bg=surface,
+            fg=muted,
+            anchor="w",
+            font=("Microsoft YaHei UI", 8),
+        )
+        lbl_status.pack(fill="x", pady=(6, 0))
+
+        # Bottom Quick-Edit Card (with toggleable Full Scrollable Original Text panel)
         editor = tk.Frame(
             root,
             bg=surface,
@@ -405,35 +512,87 @@ class InGameOverlayHUD:
             highlightbackground=border,
             highlightthickness=1,
         )
-        editor.pack(fill="x", padx=10, pady=(10, 6))
+        editor.pack(side="bottom", fill="x", padx=10, pady=(8, 6))
 
-        orig_head = tk.Frame(editor, bg=surface)
+        orig_section = tk.Frame(editor, bg=surface)
+        orig_section.pack(fill="x", pady=(0, 7))
+
+        orig_head = tk.Frame(orig_section, bg=surface)
         orig_head.pack(fill="x")
-        tk.Label(orig_head, text="原文", bg=surface, fg=muted, font=("Microsoft YaHei UI", 8)).pack(side="left")
-        lbl_entry_meta = tk.Label(orig_head, text="", bg=surface, fg=muted, font=("Microsoft YaHei UI", 8))
-        lbl_entry_meta.pack(side="right")
-
-        txt_orig = tk.Text(
-            editor,
-            height=2,
-            bg=bg,
+        tk.Label(orig_head, text="原文（完整对照）", bg=surface, fg="#9be5c8", font=("Microsoft YaHei UI", 8, "bold")).pack(side="left")
+        btn_copy_orig = tk.Button(
+            orig_head,
+            text="复制原文",
+            bg=elevated,
             fg=muted,
+            activebackground=border,
+            activeforeground=fg,
+            relief="flat",
+            padx=7,
+            pady=1,
+            cursor="hand2",
+            font=("Microsoft YaHei UI", 8),
+        )
+        btn_copy_orig.pack(side="right")
+        btn_exclude_rule = tk.Button(
+            orig_head,
+            text="加入排除",
+            bg=elevated,
+            fg=warn,
+            activebackground="#3a2f1c",
+            activeforeground=warn,
+            relief="flat",
+            padx=7,
+            pady=1,
+            cursor="hand2",
+            font=("Microsoft YaHei UI", 8),
+        )
+        btn_exclude_rule.pack(side="right", padx=(0, 6))
+        lbl_entry_meta = tk.Label(orig_head, text="", bg=surface, fg=muted, font=("Microsoft YaHei UI", 8))
+        lbl_entry_meta.pack(side="right", padx=(0, 8))
+
+        orig_box_wrap = tk.Frame(orig_section, bg=bg, highlightbackground=border, highlightthickness=1)
+        orig_box_wrap.pack(fill="x", pady=(3, 0))
+        txt_orig = tk.Text(
+            orig_box_wrap,
+            height=3,
+            bg=bg,
+            fg=fg,
+            insertbackground=fg,
             relief="flat",
             wrap="word",
             font=("Microsoft YaHei UI", 9),
             padx=7,
             pady=5,
         )
-        txt_orig.pack(fill="x", pady=(3, 7))
-        txt_orig.configure(state="disabled")
+        orig_scroll = ttk.Scrollbar(orig_box_wrap, orient="vertical", command=txt_orig.yview)
+        txt_orig.configure(yscrollcommand=orig_scroll.set)
+        txt_orig.pack(side="left", fill="x", expand=True)
+        orig_scroll.pack(side="right", fill="y")
 
+        # Keep txt_orig selectable/copyable (Ctrl+C / Ctrl+A) while strictly read-only
+        def _readonly_orig_key(ev):
+            ctrl = bool(ev.state & 0x0004)
+            if ctrl and ev.keysym.lower() in ("c", "a"):
+                return None
+            if ev.keysym in ("Left", "Right", "Up", "Down", "Home", "End", "Prior", "Next"):
+                return None
+            return "break"
+
+        txt_orig.bind("<Key>", _readonly_orig_key)
+
+        tr_head = tk.Frame(editor, bg=surface)
+        tr_head.pack(fill="x")
         tk.Label(
-            editor,
+            tr_head,
             text="译文（修改后按 Ctrl+Enter 立即保存并在游戏内生效）",
             bg=surface,
             fg=muted,
             font=("Microsoft YaHei UI", 8),
-        ).pack(anchor="w")
+        ).pack(side="left")
+        lbl_tr_meta_compact = tk.Label(tr_head, text="", bg=surface, fg=muted, font=("Microsoft YaHei UI", 8))
+        lbl_tr_meta_compact.pack(side="right")
+
         txt_tr = tk.Text(
             editor,
             height=3,
@@ -515,80 +674,24 @@ class InGameOverlayHUD:
         )
         btn_save.pack(side="right")
 
-        # ── Quick Inline Glossary Bar (顺手存术语，杜绝后续句继续翻错) ──────
-        glos_bar = tk.Frame(
-            root,
-            bg=surface,
-            padx=12,
-            pady=8,
-            highlightbackground=border,
-            highlightthickness=1,
+        # ── Entry Table (packed LAST so it cleanly fills remaining middle space) ──
+        list_wrap = tk.Frame(root, bg=bg, padx=10)
+        list_wrap.pack(side="top", fill="both", expand=True)
+        tree = ttk.Treeview(
+            list_wrap,
+            columns=("orig", "trans"),
+            show="headings",
+            style="HUD.Treeview",
+            selectmode="browse",
         )
-        glos_bar.pack(fill="x", padx=10, pady=(0, 10))
-        tk.Label(
-            glos_bar,
-            text="顺手存术语（存入后本游戏后续实时翻译立即按此译名统一）：",
-            bg=surface,
-            fg=muted,
-            font=("Microsoft YaHei UI", 8),
-        ).pack(anchor="w", pady=(0, 5))
-        glos_row = tk.Frame(glos_bar, bg=surface)
-        glos_row.pack(fill="x")
-        term_src_var = tk.StringVar()
-        term_dst_var = tk.StringVar()
-        ent_term_src = tk.Entry(
-            glos_row,
-            textvariable=term_src_var,
-            bg=bg,
-            fg=fg,
-            insertbackground=fg,
-            relief="flat",
-            highlightthickness=1,
-            highlightbackground=border,
-            highlightcolor=accent,
-            font=("Microsoft YaHei UI", 8),
-            width=18,
-        )
-        ent_term_src.pack(side="left", fill="x", expand=True, ipady=3)
-        tk.Label(glos_row, text="=", bg=surface, fg=muted, font=("Microsoft YaHei UI", 9, "bold")).pack(side="left", padx=5)
-        ent_term_dst = tk.Entry(
-            glos_row,
-            textvariable=term_dst_var,
-            bg=bg,
-            fg=fg,
-            insertbackground=fg,
-            relief="flat",
-            highlightthickness=1,
-            highlightbackground=border,
-            highlightcolor=accent,
-            font=("Microsoft YaHei UI", 8),
-            width=18,
-        )
-        ent_term_dst.pack(side="left", fill="x", expand=True, ipady=3)
-        btn_add_term = tk.Button(
-            glos_row,
-            text="存术语",
-            bg=accent_soft,
-            fg=accent,
-            activebackground=accent,
-            activeforeground="#052118",
-            relief="flat",
-            padx=10,
-            pady=3,
-            cursor="hand2",
-            font=("Microsoft YaHei UI", 8, "bold"),
-        )
-        btn_add_term.pack(side="right", padx=(6, 0))
-
-        lbl_status = tk.Label(
-            glos_bar,
-            text=f"游戏中随时按 {self.hotkey_label} 呼出或收起",
-            bg=surface,
-            fg=muted,
-            anchor="w",
-            font=("Microsoft YaHei UI", 8),
-        )
-        lbl_status.pack(fill="x", pady=(6, 0))
+        tree.heading("orig", text="原文（● 表示刚出现）")
+        tree.heading("trans", text="译文")
+        tree.column("orig", width=250, anchor="w")
+        tree.column("trans", width=265, anchor="w")
+        scroll = ttk.Scrollbar(list_wrap, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
 
         def _set_status(msg: str, color: str = muted) -> None:
             lbl_status.configure(text=msg, fg=color)
@@ -600,6 +703,25 @@ class InGameOverlayHUD:
                     btn.configure(bg=accent_soft, fg="#9be5c8", activebackground=accent_soft)
                 else:
                     btn.configure(bg=elevated, fg=muted, activebackground=border)
+
+        def _apply_show_original_ui() -> None:
+            show = bool(ui_state["show_original"])
+            if show:
+                btn_show_orig.configure(text="隐藏原文", bg=accent_soft, fg="#9be5c8", activebackground=accent_soft)
+                orig_section.pack(before=tr_head, fill="x", pady=(0, 7))
+                tree.configure(displaycolumns=("orig", "trans"))
+                lbl_tr_meta_compact.configure(text="")
+            else:
+                btn_show_orig.configure(text="显示原文", bg=elevated, fg=muted, activebackground=border)
+                orig_section.pack_forget()
+                tree.configure(displaycolumns=("trans",))
+                lbl_tr_meta_compact.configure(text=lbl_entry_meta.cget("text"))
+
+        def _style_follow_btn() -> None:
+            if ui_state["follow_latest"]:
+                btn_follow.configure(bg=accent_soft, fg="#9be5c8", activebackground=accent_soft)
+            else:
+                btn_follow.configure(bg=elevated, fg=muted, activebackground=border)
 
         def _active_project():
             pid = self.services.active_project_id
@@ -618,10 +740,9 @@ class InGameOverlayHUD:
         def _load_entry_into_editor(entry) -> None:
             ui_state["selected_id"] = entry.id
             ui_state["loaded_tr"] = entry.translation or ""
-            txt_orig.configure(state="normal")
+            ui_state["loaded_orig"] = entry.original or ""
             txt_orig.delete("1.0", "end")
-            txt_orig.insert("1.0", entry.original)
-            txt_orig.configure(state="disabled")
+            txt_orig.insert("1.0", entry.original or "")
             txt_tr.delete("1.0", "end")
             txt_tr.insert("1.0", entry.translation or "")
             meta_bits = []
@@ -629,9 +750,14 @@ class InGameOverlayHUD:
                 meta_bits.append("实时")
             if entry.locked:
                 meta_bits.append("已锁定")
-            if entry.review_reason:
+            if entry.quality_note:
+                meta_bits.append(entry.quality_note[:24])
+            elif entry.review_reason:
                 meta_bits.append(entry.review_reason[:24])
-            lbl_entry_meta.configure(text=" · ".join(meta_bits))
+            meta_str = " · ".join(meta_bits)
+            lbl_entry_meta.configure(text=meta_str)
+            if not ui_state["show_original"]:
+                lbl_tr_meta_compact.configure(text=meta_str)
             has_prev = bool((entry.prev_translation or "").strip())
             btn_undo.configure(state="normal" if has_prev else "disabled", fg=fg if has_prev else muted)
 
@@ -658,6 +784,7 @@ class InGameOverlayHUD:
 
             now = time.monotonic()
             prev_sel = ui_state["selected_id"] if keep_selection else None
+            prev_top_id = ui_state["latest_top_id"]
             tree.delete(*tree.get_children())
             ui_state["entries"].clear()
             for e in entries:
@@ -669,7 +796,25 @@ class InGameOverlayHUD:
                 tr_flat = (e.translation or "（待翻译）").replace("\n", " ↵ ")
                 tree.insert("", "end", iid=iid, values=(orig_flat, tr_flat))
 
-            if prev_sel and str(prev_sel) in ui_state["entries"]:
+            new_top_id = entries[0].id if entries else None
+            ui_state["latest_top_id"] = new_top_id
+
+            # Auto-follow latest live line when nothing is selected or a fresh line arrived while idle
+            should_auto_pick_top = (
+                bool(entries)
+                and not _is_user_typing_dirty()
+                and (
+                    prev_sel is None
+                    or str(prev_sel) not in ui_state["entries"]
+                    or (ui_state["follow_latest"] and new_top_id is not None and new_top_id != prev_top_id)
+                )
+            )
+            if should_auto_pick_top:
+                top_iid = str(entries[0].id)
+                tree.selection_set(top_iid)
+                tree.see(top_iid)
+                _load_entry_into_editor(entries[0])
+            elif prev_sel and str(prev_sel) in ui_state["entries"]:
                 tree.selection_set(str(prev_sel))
                 if not _is_user_typing_dirty():
                     _load_entry_into_editor(ui_state["entries"][str(prev_sel)])
@@ -782,6 +927,76 @@ class InGameOverlayHUD:
                 pass
             btn_alpha.configure(text="不透明" if ui_state["translucent"] else "半透明")
 
+        def _toggle_show_original() -> None:
+            ui_state["show_original"] = not ui_state["show_original"]
+            self._show_original = bool(ui_state["show_original"])
+            _apply_show_original_ui()
+            try:
+                cfg = self.services.settings()
+                cfg.overlay_show_original = self._show_original
+                self.services.global_store.save_settings(cfg)
+            except Exception:
+                pass
+            _set_status("已开启完整原文对照" if self._show_original else "已切换为仅显示译文", accent if self._show_original else muted)
+
+        def _toggle_follow_latest() -> None:
+            ui_state["follow_latest"] = not ui_state["follow_latest"]
+            _style_follow_btn()
+            _set_status("已开启自动跟随最新实时文本" if ui_state["follow_latest"] else "已暂停自动跟随（保持当前选中词条）", accent if ui_state["follow_latest"] else muted)
+
+        def _copy_original() -> None:
+            orig_text = ui_state.get("loaded_orig") or ""
+            if not orig_text:
+                _set_status("当前没有可复制的原文", warn)
+                return
+            try:
+                root.clipboard_clear()
+                root.clipboard_append(orig_text)
+                _set_status("已复制完整原文到剪贴板", accent)
+            except Exception as exc:
+                _set_status(f"复制失败：{exc}", danger)
+
+        def _exclude_current() -> None:
+            pid = ui_state.get("project_id")
+            if not pid:
+                _set_status("请先打开一个游戏项目", warn)
+                return
+            # If user highlighted text in translation box, add as output pollution exclusion rule;
+            # otherwise add highlighted original fragment (or full original) as source exclusion rule.
+            sel_tr = ""
+            try:
+                sel_tr = txt_tr.get("sel.first", "sel.last").strip()
+            except Exception:
+                sel_tr = ""
+            sel_orig = ""
+            try:
+                sel_orig = txt_orig.get("sel.first", "sel.last").strip()
+            except Exception:
+                sel_orig = ""
+
+            if sel_tr:
+                target = "output"
+                pattern = sel_tr
+            elif sel_orig:
+                target = "source"
+                pattern = sel_orig
+            else:
+                target = "source"
+                pattern = (ui_state.get("loaded_orig") or "").strip()
+
+            if not pattern:
+                _set_status("请先选择一条文本或框选要排除的片段", warn)
+                return
+            try:
+                res = self.services.add_exclusion_pattern(pid, pattern, target=target, apply_existing=True)
+                kind_lbl = "译文拦截规则" if target == "output" else "原文排除规则"
+                cleaned = res.get("output_cleaned", 0) if target == "output" else res.get("source_skipped", 0)
+                extra = f"（已清理 {cleaned} 条并热同步）" if cleaned > 0 else ""
+                _set_status(f"已加入{kind_lbl}「{pattern[:24]}」{extra}", accent)
+                _refresh_list(keep_selection=False)
+            except Exception as exc:
+                _set_status(f"添加排除失败：{exc}", danger)
+
         def _hide_win() -> None:
             self._visible = False
             root.withdraw()
@@ -800,9 +1015,15 @@ class InGameOverlayHUD:
         for k, b in tab_btns.items():
             b.configure(command=lambda key=k: _switch_filter(key))
         _style_tabs()
+        _apply_show_original_ui()
+        _style_follow_btn()
 
         btn_hide.configure(command=_hide_win)
         btn_alpha.configure(command=_toggle_alpha)
+        btn_show_orig.configure(command=_toggle_show_original)
+        btn_follow.configure(command=_toggle_follow_latest)
+        btn_copy_orig.configure(command=_copy_original)
+        btn_exclude_rule.configure(command=_exclude_current)
         btn_refresh.configure(command=lambda: _refresh_list(keep_selection=True))
         btn_save.configure(command=_save_current)
         btn_retrans.configure(command=_retranslate_current)
@@ -850,6 +1071,9 @@ class InGameOverlayHUD:
                     root.title(f"UL10nForge · 游戏内悬浮改译 ({lbl})")
                     btn_hide.configure(text=f"收起 ({lbl})")
                     _set_status(f"全局热键已生效：{lbl}", accent)
+                elif cmd == "set_show_original":
+                    ui_state["show_original"] = bool(payload)
+                    _apply_show_original_ui()
                 elif cmd == "refresh" and self._visible:
                     need_refresh = True
                 elif cmd == "retrans_done":
