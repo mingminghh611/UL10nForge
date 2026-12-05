@@ -73,6 +73,8 @@ namespace UL10nForge.FontGuard
         private static readonly Dictionary<int, object> OsFontCache = new Dictionary<int, object>();
         private static readonly List<object> ManagedTmpFallbacks = new List<object>();
         private static readonly Dictionary<int, bool> PatchedFontIds = new Dictionary<int, bool>();
+        private static readonly Dictionary<int, bool> PatchedUnityFontIds = new Dictionary<int, bool>();
+        private static readonly Dictionary<int, bool> PatchedUiToolkitFontIds = new Dictionary<int, bool>();
         private static readonly Dictionary<int, bool> HealedShaderIds = new Dictionary<int, bool>();
         private static readonly uint[] CjkProbeCodepoints = new uint[] { 0x7684u, 0x4E2Du, 0x6587u, 0x662Fu }; // 的 中 文 是
 
@@ -90,6 +92,10 @@ namespace UL10nForge.FontGuard
         private static int _uiToolkitAttempts;
         private static bool _uiToolkitSucceeded;
         private static bool _loggedTmpSummary;
+        private static bool _loggedTmpDiagWarn;
+        private static bool _xuatFontPatchAttempted;
+        private static bool _xuatFontPatchInstalled;
+        private static int _patchedUnityFontsLoggedCount;
         private static FontGuardConfig _config;
         private static Action<string> _logInfo;
         private static Action<string> _logWarn;
@@ -156,6 +162,15 @@ namespace UL10nForge.FontGuard
         public static void RunGuardPass(bool forceRefreshMeshes)
         {
             if (_config == null) return;
+
+            // Install Harmony patch for XUnity's FontHelper.GetTextFont(int) so IL2CPP stripped
+            // Font.CreateDynamicFontFromOSFont(string, int) NEVER crashes UGUI text discovery!
+            if (_config.EnableLegacyTextFix && !_xuatFontPatchInstalled)
+            {
+                try { InstallXUnityFontPatch(); }
+                catch (Exception ex) { SafeWarn("XUnity FontHelper patch error: " + UnwrapEx(ex)); }
+            }
+
             try { GuardTextMeshPro(forceRefreshMeshes); }
             catch (Exception ex) { SafeWarn("TMP guard pass error: " + UnwrapEx(ex)); }
 
@@ -167,15 +182,104 @@ namespace UL10nForge.FontGuard
 
             if (_config.EnableLegacyTextFix)
             {
-                // Run full legacy component scans during startup (first 4 passes), and on later scene
-                // loads only when the game was observed to actually use legacy TextMesh / UGUI Text / NGUI.
-                if (_legacyScanCount < 4 || _hasObservedLegacyText)
+                // Stage E0: Patch fontNames CJK fallback chain on ALL loaded dynamic UnityEngine.Font assets
+                // (fixes embedded Inter/Roboto/Arial fonts even when game scripts reset .font every frame!)
+                try { PatchLoadedUnityFontFallbacks(); }
+                catch (Exception ex) { SafeWarn("UnityEngine.Font fallback patch error: " + UnwrapEx(ex)); }
+
+                // Run full legacy component scans during startup (first 5 passes), and on later scene
+                // loads whenever the game was observed to use legacy TextMesh / UGUI Text / NGUI.
+                if (_legacyScanCount < 5 || _hasObservedLegacyText)
                 {
                     _legacyScanCount++;
                     try { GuardLegacyTextComponents(); }
                     catch (Exception ex) { SafeWarn("Legacy text guard error: " + UnwrapEx(ex)); }
                 }
             }
+        }
+
+        // ── Harmony Patch: XUnity FontHelper.GetTextFont(int) (Fixes IL2CPP Stripped Font Crash) ──
+
+        public static void InstallXUnityFontPatch()
+        {
+            if (_xuatFontPatchInstalled) return;
+            Type helperType = FindType("XUnity.AutoTranslator.Plugin.Core.Fonts.FontHelper");
+            if (helperType == null) return; // XUnity not loaded yet; retry on next pass
+
+            if (_xuatFontPatchAttempted) return;
+            _xuatFontPatchAttempted = true;
+
+            try
+            {
+                MethodInfo target = helperType.GetMethod(
+                    "GetTextFont",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
+                    null,
+                    new Type[] { typeof(int) },
+                    null
+                );
+                if (target == null || target.ReturnType == typeof(void)) return;
+
+                Type harmonyType = FindType("HarmonyLib.Harmony");
+                Type harmonyMethodType = FindType("HarmonyLib.HarmonyMethod");
+                if (harmonyType == null || harmonyMethodType == null) return;
+
+                MethodInfo genPrefix = typeof(FontGuardCore).GetMethod(
+                    "SafeXUnityGetTextFontPrefix",
+                    BindingFlags.NonPublic | BindingFlags.Static
+                );
+                if (genPrefix == null || !genPrefix.IsGenericMethodDefinition) return;
+
+                MethodInfo concretePrefix = genPrefix.MakeGenericMethod(target.ReturnType);
+                object harmony = Activator.CreateInstance(harmonyType, new object[] { "com.ul10nforge.fontguard.xuatfont" });
+                object prefixHm = Activator.CreateInstance(harmonyMethodType, new object[] { concretePrefix });
+
+                MethodInfo patchMi = null;
+                MethodInfo[] methods = harmonyType.GetMethods(BindingFlags.Public | BindingFlags.Instance);
+                for (int i = 0; i < methods.Length; i++)
+                {
+                    MethodInfo m = methods[i];
+                    if (m.Name != "Patch") continue;
+                    ParameterInfo[] ps = m.GetParameters();
+                    if (ps.Length >= 2 && ps[0].ParameterType == typeof(MethodBase) && ps[1].ParameterType == harmonyMethodType)
+                    {
+                        patchMi = m;
+                        break;
+                    }
+                }
+                if (patchMi == null) return;
+
+                ParameterInfo[] pps = patchMi.GetParameters();
+                object[] invokeArgs = new object[pps.Length];
+                invokeArgs[0] = target;
+                invokeArgs[1] = prefixHm;
+                patchMi.Invoke(harmony, invokeArgs);
+
+                _xuatFontPatchInstalled = true;
+                SafeInfo("Patched XUnity FontHelper.GetTextFont(int) (IL2CPP-safe CJK font provider active).");
+            }
+            catch (Exception ex)
+            {
+                SafeWarn("XUnity FontHelper patch skipped: " + UnwrapEx(ex));
+            }
+        }
+
+        private static bool SafeXUnityGetTextFontPrefix<TFont>(int size, ref TFont __result) where TFont : class
+        {
+            try
+            {
+                Type fontType = FindType("UnityEngine.Font") ?? typeof(TFont);
+                object f = GetOrCreateOsFont(fontType, size);
+                if (!IsUnityNull(f) && f is TFont)
+                {
+                    __result = (TFont)f;
+                    return false;
+                }
+            }
+            catch
+            {
+            }
+            return true;
         }
 
         private static string UnwrapEx(Exception ex)
@@ -891,6 +995,17 @@ namespace UL10nForge.FontGuard
                     + ", inMemorySdf=" + _sdfPackSucceeded
                 );
             }
+            else if (!IsTmpHealthy && !_loggedTmpDiagWarn && (_dynamicAttempts >= 3 || _bundleAttempts >= 3 || _sdfPackAttempts >= 3))
+            {
+                _loggedTmpDiagWarn = true;
+                SafeWarn(
+                    "TMP guard still waiting for a valid CJK fallback: liveShader=" + (!IsUnityNull(liveShader))
+                    + ", fallbackList=" + (fallbackList != null)
+                    + ", dynAttempts=" + _dynamicAttempts
+                    + ", bundleAttempts=" + _bundleAttempts
+                    + ", sdfAttempts=" + _sdfPackAttempts
+                );
+            }
         }
 
         private static bool IsManagedTmpFont(object fontAsset)
@@ -998,6 +1113,34 @@ namespace UL10nForge.FontGuard
                     {
                         _cachedLiveShader = sh;
                         return sh;
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            // Also inspect live TMP_Text components in the active scene (handles URP/HDRP or custom TMP shaders)
+            try
+            {
+                Type tmpTextType = FindType("TMPro.TMP_Text");
+                if (tmpTextType != null)
+                {
+                    List<object> texts = FindSceneObjects(tmpTextType);
+                    int scanMax = texts.Count > 32 ? 32 : texts.Count;
+                    for (int i = 0; i < scanMax; i++)
+                    {
+                        object txt = texts[i];
+                        if (IsUnityNull(txt)) continue;
+                        object mat = GetPropOrField(txt, tmpTextType, "fontSharedMaterial")
+                            ?? GetPropOrField(txt, tmpTextType, "fontMaterial");
+                        if (IsUnityNull(mat)) continue;
+                        object sh = GetPropOrField(mat, mat.GetType(), "shader");
+                        if (IsShaderSupported(sh))
+                        {
+                            _cachedLiveShader = sh;
+                            return sh;
+                        }
                     }
                 }
             }
@@ -1306,19 +1449,7 @@ namespace UL10nForge.FontGuard
 
             if (IsUnityNull(created) && fontType != null)
             {
-                try
-                {
-                    ConstructorInfo ctor = fontType.GetConstructor(new Type[] { typeof(string) });
-                    if (ctor != null)
-                    {
-                        srcFont = ctor.Invoke(new object[] { filePath });
-                    }
-                }
-                catch
-                {
-                    srcFont = null;
-                }
-
+                srcFont = CreateUnityFontFromSpecificFile(fontType, filePath);
                 if (!IsUnityNull(srcFont))
                 {
                     created = InvokeCreateFontAssetWithFont(tmpFontType, fontType, srcFont);
@@ -1347,29 +1478,17 @@ namespace UL10nForge.FontGuard
 
             if (fontType != null)
             {
+                // IL2CPP-safe OS Font creation (array overload -> Internal_CreateDynamicFont -> single-string overload)
                 try
                 {
-                    MethodInfo createOsMi = fontType.GetMethod("CreateDynamicFontFromOSFont", BindingFlags.Public | BindingFlags.Static, null, new Type[] { typeof(string), typeof(int) }, null);
-                    if (createOsMi != null)
+                    object osFont = CreateUnityFontFromOsArray(fontType, 44);
+                    if (!IsUnityNull(osFont))
                     {
-                        string[] families = new string[] { _config.OsFont, "Microsoft YaHei", "SimHei", "SimSun", "DengXian" };
-                        for (int i = 0; i < families.Length; i++)
+                        object created = InvokeCreateFontAssetWithFont(tmpFontType, fontType, osFont);
+                        if (!IsUnityNull(created))
                         {
-                            if (string.IsNullOrEmpty(families[i])) continue;
-                            try
-                            {
-                                object osFont = createOsMi.Invoke(null, new object[] { families[i], 44 });
-                                if (IsUnityNull(osFont)) continue;
-                                object created = InvokeCreateFontAssetWithFont(tmpFontType, fontType, osFont);
-                                if (!IsUnityNull(created))
-                                {
-                                    ConfigureDynamicTmp(created, osFont, "UL10nForge_OSFont_" + families[i], liveShader);
-                                    if (SmokeTestDynamicTmp(created)) return created;
-                                }
-                            }
-                            catch
-                            {
-                            }
+                            ConfigureDynamicTmp(created, osFont, "UL10nForge_OSFont_Multi", liveShader);
+                            if (SmokeTestDynamicTmp(created)) return created;
                         }
                     }
                 }
@@ -1383,7 +1502,7 @@ namespace UL10nForge.FontGuard
                 MethodInfo m = tmpFontType.GetMethod("CreateFontAsset", BindingFlags.Public | BindingFlags.Static, null, new Type[] { typeof(string), typeof(string), typeof(int) }, null);
                 if (m != null)
                 {
-                    string[] families = new string[] { _config.OsFont, "Microsoft YaHei", "SimHei", "SimSun" };
+                    string[] families = BuildPreferredOsFontFamilies();
                     for (int i = 0; i < families.Length; i++)
                     {
                         if (string.IsNullOrEmpty(families[i])) continue;
@@ -1472,6 +1591,7 @@ namespace UL10nForge.FontGuard
         private static bool SmokeTestDynamicTmp(object tmpFont)
         {
             if (IsUnityNull(tmpFont)) return false;
+            const string probe = "的一是在中文测试「」";
             try
             {
                 Type t = tmpFont.GetType();
@@ -1483,20 +1603,29 @@ namespace UL10nForge.FontGuard
                     ParameterInfo[] ps = m.GetParameters();
                     if (ps.Length == 1 && ps[0].ParameterType == typeof(string))
                     {
-                        m.Invoke(tmpFont, new object[] { "的一是在中文测试「」" });
-                        return HasCjkGlyphs(tmpFont);
+                        m.Invoke(tmpFont, new object[] { probe });
+                        if (HasCjkGlyphs(tmpFont)) return true;
+                        continue;
                     }
-                    if (ps.Length == 2 && ps[0].ParameterType == typeof(string) && ps[1].IsOut)
+                    if (ps.Length == 2 && ps[0].ParameterType == typeof(string) && ps[1].ParameterType == typeof(bool))
                     {
-                        object[] args = new object[] { "的一是在中文测试「」", null };
-                        m.Invoke(tmpFont, args);
-                        return HasCjkGlyphs(tmpFont);
+                        m.Invoke(tmpFont, new object[] { probe, false });
+                        if (HasCjkGlyphs(tmpFont)) return true;
+                        continue;
                     }
-                    if (ps.Length == 3 && ps[0].ParameterType == typeof(string) && ps[1].IsOut && ps[2].ParameterType == typeof(bool))
+                    if (ps.Length == 2 && ps[0].ParameterType == typeof(string) && (ps[1].IsOut || ps[1].ParameterType.IsByRef))
                     {
-                        object[] args = new object[] { "的一是在中文测试「」", null, false };
+                        object[] args = new object[] { probe, null };
                         m.Invoke(tmpFont, args);
-                        return HasCjkGlyphs(tmpFont);
+                        if (HasCjkGlyphs(tmpFont)) return true;
+                        continue;
+                    }
+                    if (ps.Length == 3 && ps[0].ParameterType == typeof(string) && (ps[1].IsOut || ps[1].ParameterType.IsByRef) && ps[2].ParameterType == typeof(bool))
+                    {
+                        object[] args = new object[] { probe, null, false };
+                        m.Invoke(tmpFont, args);
+                        if (HasCjkGlyphs(tmpFont)) return true;
+                        continue;
                     }
                 }
             }
@@ -1506,7 +1635,54 @@ namespace UL10nForge.FontGuard
             return HasCjkGlyphs(tmpFont);
         }
 
-        // ── Layer 3: Direct AssetBundle.LoadFromFile TMP Fallback ───────────
+        // ── Layer 3: Direct AssetBundle.LoadFromFile / LoadFromMemory TMP Fallback ──
+
+        private static object LoadAssetBundleSafe(Type abType, string bundlePath)
+        {
+            if (abType == null || string.IsNullOrEmpty(bundlePath) || !File.Exists(bundlePath)) return null;
+            try
+            {
+                MethodInfo loadMi = abType.GetMethod("LoadFromFile", BindingFlags.Public | BindingFlags.Static, null, new Type[] { typeof(string) }, null);
+                if (loadMi != null)
+                {
+                    object b = loadMi.Invoke(null, new object[] { bundlePath });
+                    if (!IsUnityNull(b)) return b;
+                }
+            }
+            catch
+            {
+            }
+
+            // Fallback to LoadFromMemory (handles non-ASCII game paths or stripped LoadFromFile in IL2CPP)
+            try
+            {
+                byte[] bytes = File.ReadAllBytes(bundlePath);
+                if (bytes == null || bytes.Length == 0) return null;
+                MethodInfo[] ms = abType.GetMethods(BindingFlags.Public | BindingFlags.Static);
+                for (int i = 0; i < ms.Length; i++)
+                {
+                    MethodInfo m = ms[i];
+                    if (m.Name != "LoadFromMemory") continue;
+                    ParameterInfo[] ps = m.GetParameters();
+                    if (ps.Length == 1)
+                    {
+                        object arg0 = ConvertArrayArg(bytes, ps[0].ParameterType);
+                        object b = m.Invoke(null, new object[] { arg0 });
+                        if (!IsUnityNull(b)) return b;
+                    }
+                    else if (ps.Length == 2 && ps[1].ParameterType == typeof(uint))
+                    {
+                        object arg0 = ConvertArrayArg(bytes, ps[0].ParameterType);
+                        object b = m.Invoke(null, new object[] { arg0, 0u });
+                        if (!IsUnityNull(b)) return b;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return null;
+        }
 
         private static object LoadTmpFontFromAssetBundle(Type tmpFontType, string bundlePath, object liveShader)
         {
@@ -1515,9 +1691,7 @@ namespace UL10nForge.FontGuard
             {
                 Type abType = FindType("UnityEngine.AssetBundle");
                 if (abType == null) return null;
-                MethodInfo loadMi = abType.GetMethod("LoadFromFile", BindingFlags.Public | BindingFlags.Static, null, new Type[] { typeof(string) }, null);
-                if (loadMi == null) return null;
-                object bundle = loadMi.Invoke(null, new object[] { bundlePath });
+                object bundle = LoadAssetBundleSafe(abType, bundlePath);
                 if (IsUnityNull(bundle)) return null;
 
                 object loadedArr = null;
@@ -1985,7 +2159,7 @@ namespace UL10nForge.FontGuard
             }
         }
 
-        // ── Stage E1: UI Toolkit (UIElements) TextSettings Fallback ───────────
+        // ── Stage E1: UI Toolkit (UIElements) TextSettings + Per-Font Fallback ──
 
         private static void GuardUiToolkit()
         {
@@ -2010,6 +2184,27 @@ namespace UL10nForge.FontGuard
                         _managedUiToolkitFont = CreateDynamicTextCoreFont(faType, fontType, osPaths[i]);
                     }
                 }
+                if (IsUnityNull(_managedUiToolkitFont) && fontType != null)
+                {
+                    try
+                    {
+                        object osFont = CreateUnityFontFromOsArray(fontType, 44);
+                        if (!IsUnityNull(osFont))
+                        {
+                            object fa = InvokeCreateFontAssetWithFont(faType, fontType, osFont);
+                            if (!IsUnityNull(fa))
+                            {
+                                SetPropOrField(fa, fa.GetType(), "isMultiAtlasTexturesEnabled", true);
+                                DontDestroy(osFont);
+                                DontDestroy(fa);
+                                _managedUiToolkitFont = fa;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
                 if (!IsUnityNull(_managedUiToolkitFont))
                 {
                     _uiToolkitSucceeded = true;
@@ -2026,6 +2221,26 @@ namespace UL10nForge.FontGuard
                 object fb = GetPropOrField(ts, ts.GetType(), "fallbackFontAssets");
                 if (fb != null) ListAddItem(fb, _managedUiToolkitFont);
             }
+
+            // Also patch per-FontAsset fallbackFontAssetTable for UI Toolkit fonts
+            int managedId = GetUnityInstanceId(_managedUiToolkitFont);
+            List<object> allUiFonts = FindAllLoadedObjects(faType);
+            for (int i = 0; i < allUiFonts.Count; i++)
+            {
+                object uf = allUiFonts[i];
+                if (IsUnityNull(uf) || object.ReferenceEquals(uf, _managedUiToolkitFont)) continue;
+                int fid = GetUnityInstanceId(uf);
+                if (fid != 0 && (fid == managedId || PatchedUiToolkitFontIds.ContainsKey(fid))) continue;
+                object perList = GetOrInitPerFontFallbackList(uf);
+                if (perList != null)
+                {
+                    bool added = ListAddItem(perList, _managedUiToolkitFont);
+                    if (fid != 0 && (added || ListContainsUnityObj(perList, _managedUiToolkitFont)))
+                    {
+                        PatchedUiToolkitFontIds[fid] = true;
+                    }
+                }
+            }
         }
 
         private static object CreateDynamicTextCoreFont(Type faType, Type fontType, string filePath)
@@ -2041,9 +2256,7 @@ namespace UL10nForge.FontGuard
                     return direct;
                 }
                 if (fontType == null) return null;
-                ConstructorInfo ctor = fontType.GetConstructor(new Type[] { typeof(string) });
-                if (ctor == null) return null;
-                object src = ctor.Invoke(new object[] { filePath });
+                object src = CreateUnityFontFromSpecificFile(fontType, filePath);
                 if (IsUnityNull(src)) return null;
                 object fa = InvokeCreateFontAssetWithFont(faType, fontType, src);
                 if (IsUnityNull(fa)) return null;
@@ -2058,14 +2271,314 @@ namespace UL10nForge.FontGuard
             }
         }
 
+        // ── Stage E0: Patch fontNames CJK Fallback Chain on ALL Loaded Dynamic UnityEngine.Font Assets ──
+
+        private static string[] BuildPreferredOsFontFamilies()
+        {
+            List<string> fams = new List<string>();
+            string[] defaults = new string[]
+            {
+                _config != null ? _config.OsFont : "Microsoft YaHei",
+                "Microsoft YaHei",
+                "Microsoft YaHei UI",
+                "SimHei",
+                "DengXian",
+                "SimSun",
+                "Yu Gothic",
+                "Meiryo"
+            };
+            for (int i = 0; i < defaults.Length; i++)
+            {
+                string s = defaults[i];
+                if (string.IsNullOrEmpty(s)) continue;
+                bool exists = false;
+                for (int j = 0; j < fams.Count; j++)
+                {
+                    if (fams[j].Equals(s, StringComparison.OrdinalIgnoreCase))
+                    {
+                        exists = true;
+                        break;
+                    }
+                }
+                if (!exists) fams.Add(s);
+            }
+            return fams.ToArray();
+        }
+
+        private static bool HasAnyCjkOsFontName(List<string> names)
+        {
+            if (names == null || names.Count == 0) return false;
+            string[] cjkKnown = new string[] { "Microsoft YaHei", "SimHei", "DengXian", "SimSun", "NSimSun", "FangSong", "KaiTi", "Noto Sans", "WenKai", "Source Han" };
+            for (int i = 0; i < names.Count; i++)
+            {
+                string cur = names[i];
+                if (string.IsNullOrEmpty(cur)) continue;
+                if (_config != null && !string.IsNullOrEmpty(_config.OsFont)
+                    && cur.IndexOf(_config.OsFont, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return true;
+                }
+                for (int k = 0; k < cjkKnown.Length; k++)
+                {
+                    if (cur.IndexOf(cjkKnown[k], StringComparison.OrdinalIgnoreCase) >= 0) return true;
+                }
+            }
+            return false;
+        }
+
+        private static void PatchLoadedUnityFontFallbacks()
+        {
+            Type fontType = FindType("UnityEngine.Font");
+            if (fontType == null) return;
+
+            List<object> loadedFonts = FindAllLoadedObjects(fontType);
+            if (loadedFonts.Count == 0) return;
+
+            string[] cjkFamilies = BuildPreferredOsFontFamilies();
+            int newlyPatched = 0;
+
+            for (int i = 0; i < loadedFonts.Count; i++)
+            {
+                object f = loadedFonts[i];
+                if (IsUnityNull(f)) continue;
+                int fid = GetUnityInstanceId(f);
+                if (fid != 0 && PatchedUnityFontIds.ContainsKey(fid)) continue;
+
+                try
+                {
+                    object dynObj = GetPropOrField(f, fontType, "dynamic");
+                    if (dynObj is bool && !(bool)dynObj)
+                    {
+                        // Static bitmap font — do not touch fontNames
+                        if (fid != 0) PatchedUnityFontIds[fid] = true;
+                        continue;
+                    }
+
+                    List<object> rawNames = SnapshotList(GetPropOrField(f, fontType, "fontNames"));
+                    List<string> curNames = new List<string>();
+                    for (int n = 0; n < rawNames.Count; n++)
+                    {
+                        string s = rawNames[n] as string;
+                        if (!string.IsNullOrEmpty(s)) curNames.Add(s);
+                    }
+
+                    if (curNames.Count == 0 && !(dynObj is bool && (bool)dynObj))
+                    {
+                        continue;
+                    }
+
+                    if (HasAnyCjkOsFontName(curNames))
+                    {
+                        if (fid != 0) PatchedUnityFontIds[fid] = true;
+                        continue;
+                    }
+
+                    List<string> merged = new List<string>();
+                    for (int n = 0; n < curNames.Count; n++) merged.Add(curNames[n]);
+                    for (int k = 0; k < cjkFamilies.Length; k++)
+                    {
+                        string cand = cjkFamilies[k];
+                        bool dup = false;
+                        for (int m = 0; m < merged.Count; m++)
+                        {
+                            if (merged[m].Equals(cand, StringComparison.OrdinalIgnoreCase))
+                            {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) merged.Add(cand);
+                    }
+
+                    if (SetPropOrField(f, fontType, "fontNames", merged.ToArray()))
+                    {
+                        newlyPatched++;
+                        if (fid != 0) PatchedUnityFontIds[fid] = true;
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            if (newlyPatched > 0)
+            {
+                _patchedUnityFontsLoggedCount += newlyPatched;
+                SafeInfo("Stage E0 patched " + newlyPatched + " loaded dynamic UnityEngine.Font asset(s) with CJK OS fallback chain (total=" + _patchedUnityFontsLoggedCount + ").");
+            }
+        }
+
+        private static object CreateUnityFontFromSpecificFile(Type fontType, string filePath)
+        {
+            if (fontType == null || string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return null;
+
+            // Path 1: public Font(string nameOrPath)
+            try
+            {
+                ConstructorInfo ctor = fontType.GetConstructor(new Type[] { typeof(string) });
+                if (ctor != null)
+                {
+                    object f = ctor.Invoke(new object[] { filePath });
+                    if (!IsUnityNull(f)) return f;
+                }
+            }
+            catch
+            {
+            }
+
+            // Path 2 (IL2CPP stripped .ctor(string)): new Font() + Font.Internal_CreateFontFromPath(Font self, string fontPath)
+            try
+            {
+                ConstructorInfo defCtor = fontType.GetConstructor(Type.EmptyTypes);
+                MethodInfo icfp = fontType.GetMethod(
+                    "Internal_CreateFontFromPath",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
+                    null,
+                    new Type[] { fontType, typeof(string) },
+                    null
+                );
+                if (defCtor != null && icfp != null)
+                {
+                    object f = defCtor.Invoke(null);
+                    if (!IsUnityNull(f))
+                    {
+                        icfp.Invoke(null, new object[] { f, filePath });
+                        if (!IsUnityNull(f)) return f;
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            return null;
+        }
+
+        private static object CreateUnityFontFromOsArray(Type fontType, int size)
+        {
+            if (fontType == null) return null;
+            int safeSize = size <= 0 ? 24 : (size < 12 ? 12 : (size > 72 ? 72 : size));
+            string[] families = BuildPreferredOsFontFamilies();
+
+            // Path 1 (Preferred on both Mono & IL2CPP): Font.CreateDynamicFontFromOSFont(string[]/Il2CppStringArray, int)
+            try
+            {
+                MethodInfo[] ms = fontType.GetMethods(BindingFlags.Public | BindingFlags.Static);
+                for (int i = 0; i < ms.Length; i++)
+                {
+                    MethodInfo m = ms[i];
+                    if (m.Name != "CreateDynamicFontFromOSFont") continue;
+                    ParameterInfo[] ps = m.GetParameters();
+                    if (ps.Length == 2 && ps[0].ParameterType != typeof(string) && ps[1].ParameterType == typeof(int))
+                    {
+                        object arrArg = ConvertArrayArg(families, ps[0].ParameterType);
+                        object f = m.Invoke(null, new object[] { arrArg, safeSize });
+                        if (!IsUnityNull(f)) return f;
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            // Path 2 (IL2CPP fallback): new Font() + Font.Internal_CreateDynamicFont(Font, string[]/Il2CppStringArray, int)
+            try
+            {
+                ConstructorInfo defCtor = fontType.GetConstructor(Type.EmptyTypes);
+                if (defCtor != null)
+                {
+                    MethodInfo[] ms = fontType.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                    for (int i = 0; i < ms.Length; i++)
+                    {
+                        MethodInfo m = ms[i];
+                        if (m.Name != "Internal_CreateDynamicFont") continue;
+                        ParameterInfo[] ps = m.GetParameters();
+                        if (ps.Length == 3 && ps[0].ParameterType.IsAssignableFrom(fontType) && ps[2].ParameterType == typeof(int))
+                        {
+                            object f = defCtor.Invoke(null);
+                            if (!IsUnityNull(f))
+                            {
+                                object arrArg = ConvertArrayArg(families, ps[1].ParameterType);
+                                m.Invoke(null, new object[] { f, arrArg, safeSize });
+                                if (!IsUnityNull(f)) return f;
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            // Path 3 (Legacy / Mono single-string overload): Font.CreateDynamicFontFromOSFont(string, int)
+            try
+            {
+                MethodInfo mi = fontType.GetMethod("CreateDynamicFontFromOSFont", BindingFlags.Public | BindingFlags.Static, null, new Type[] { typeof(string), typeof(int) }, null);
+                if (mi != null)
+                {
+                    for (int i = 0; i < families.Length; i++)
+                    {
+                        if (string.IsNullOrEmpty(families[i])) continue;
+                        try
+                        {
+                            object f = mi.Invoke(null, new object[] { families[i], safeSize });
+                            if (!IsUnityNull(f)) return f;
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            return null;
+        }
+
         // ── Stage E2: 3D TextMesh, UGUI Text & NGUI UILabel Safety Net ──────
+
+        private static bool UnityFontSupportsCjk(object curFont, Type fontType, MethodInfo hasCharMi, char cjk)
+        {
+            if (IsUnityNull(curFont)) return false;
+            if (hasCharMi != null)
+            {
+                try
+                {
+                    return (bool)hasCharMi.Invoke(curFont, new object[] { cjk });
+                }
+                catch
+                {
+                }
+            }
+            // Fallback heuristic ONLY when Font.HasCharacter(char) was stripped in IL2CPP:
+            try
+            {
+                object dynObj = GetPropOrField(curFont, fontType, "dynamic");
+                if (dynObj is bool && (bool)dynObj)
+                {
+                    List<object> rawNames = SnapshotList(GetPropOrField(curFont, fontType, "fontNames"));
+                    List<string> curNames = new List<string>();
+                    for (int i = 0; i < rawNames.Count; i++)
+                    {
+                        string s = rawNames[i] as string;
+                        if (!string.IsNullOrEmpty(s)) curNames.Add(s);
+                    }
+                    if (HasAnyCjkOsFontName(curNames)) return true;
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
 
         private static void GuardLegacyTextComponents()
         {
             Type fontType = FindType("UnityEngine.Font");
             if (fontType == null) return;
             MethodInfo hasCharMi = fontType.GetMethod("HasCharacter", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(char) }, null);
-            if (hasCharMi == null) return;
 
             Type tmType = FindType("UnityEngine.TextMesh");
             if (tmType != null)
@@ -2081,12 +2594,7 @@ namespace UL10nForge.FontGuard
                     char cjk = FindFirstCjkChar(txt);
                     if (cjk == '\0') continue;
                     object curFont = GetPropOrField(tm, tmType, "font");
-                    if (!IsUnityNull(curFont))
-                    {
-                        bool has = false;
-                        try { has = (bool)hasCharMi.Invoke(curFont, new object[] { cjk }); } catch { }
-                        if (has) continue;
-                    }
+                    if (UnityFontSupportsCjk(curFont, fontType, hasCharMi, cjk)) continue;
                     int fsize = 24;
                     object fsObj = GetPropOrField(tm, tmType, "fontSize");
                     if (fsObj != null) { try { fsize = Convert.ToInt32(fsObj); } catch { } }
@@ -2146,12 +2654,7 @@ namespace UL10nForge.FontGuard
                     char cjk = FindFirstCjkChar(txt);
                     if (cjk == '\0') continue;
                     object curFont = GetPropOrField(ut, uiTextType, "font");
-                    if (!IsUnityNull(curFont))
-                    {
-                        bool has = false;
-                        try { has = (bool)hasCharMi.Invoke(curFont, new object[] { cjk }); } catch { }
-                        if (has) continue;
-                    }
+                    if (UnityFontSupportsCjk(curFont, fontType, hasCharMi, cjk)) continue;
                     int fsize = 24;
                     object fsObj = GetPropOrField(ut, uiTextType, "fontSize");
                     if (fsObj != null) { try { fsize = Convert.ToInt32(fsObj); } catch { } }
@@ -2177,9 +2680,7 @@ namespace UL10nForge.FontGuard
                     if (cjk == '\0') continue;
                     object curFont = GetPropOrField(lbl, uiLabelType, "trueTypeFont");
                     if (IsUnityNull(curFont)) continue;
-                    bool has = false;
-                    try { has = (bool)hasCharMi.Invoke(curFont, new object[] { cjk }); } catch { }
-                    if (has) continue;
+                    if (UnityFontSupportsCjk(curFont, fontType, hasCharMi, cjk)) continue;
                     int fsize = 24;
                     object fsObj = GetPropOrField(lbl, uiLabelType, "fontSize");
                     if (fsObj != null) { try { fsize = Convert.ToInt32(fsObj); } catch { } }
@@ -2194,32 +2695,41 @@ namespace UL10nForge.FontGuard
 
         private static object GetOrCreateOsFont(Type fontType, int size)
         {
+            if (fontType == null) return null;
             int bucket = size <= 0 ? 24 : (size < 14 ? 14 : (size > 64 ? 64 : size));
             object cached;
             if (OsFontCache.TryGetValue(bucket, out cached) && !IsUnityNull(cached))
             {
                 return cached;
             }
-            if (OsFontCache.Count > 32) return null;
-            try
+            if (OsFontCache.Count > 32)
             {
-                MethodInfo mi = fontType.GetMethod("CreateDynamicFontFromOSFont", BindingFlags.Public | BindingFlags.Static, null, new Type[] { typeof(string), typeof(int) }, null);
-                if (mi == null) return null;
-                string[] cands = new string[] { _config.OsFont, "Microsoft YaHei", "SimHei", "SimSun" };
-                for (int i = 0; i < cands.Length; i++)
+                // Return any existing valid cached font rather than failing completely
+                foreach (KeyValuePair<int, object> kv in OsFontCache)
                 {
-                    if (string.IsNullOrEmpty(cands[i])) continue;
-                    object f = mi.Invoke(null, new object[] { cands[i], bucket });
-                    if (!IsUnityNull(f))
-                    {
-                        DontDestroy(f);
-                        OsFontCache[bucket] = f;
-                        return f;
-                    }
+                    if (!IsUnityNull(kv.Value)) return kv.Value;
+                }
+                return null;
+            }
+
+            // 1) Preferred: OS multi-family dynamic font (IL2CPP-safe array overload -> Internal_CreateDynamicFont -> single-string)
+            object f = CreateUnityFontFromOsArray(fontType, bucket);
+
+            // 2) Fallback: chosen bundled TTF file if OS font creation APIs were all stripped
+            if (IsUnityNull(f) && _config != null)
+            {
+                string ttfPath = _config.ResolvePath(_config.FontTtf);
+                if (!string.IsNullOrEmpty(ttfPath) && File.Exists(ttfPath))
+                {
+                    f = CreateUnityFontFromSpecificFile(fontType, ttfPath);
                 }
             }
-            catch
+
+            if (!IsUnityNull(f))
             {
+                DontDestroy(f);
+                OsFontCache[bucket] = f;
+                return f;
             }
             return null;
         }

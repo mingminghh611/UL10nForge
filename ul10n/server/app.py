@@ -784,7 +784,60 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         project = svc.global_store.get_project(project_id)
-        return {"ok": True, "deploy": res, "project": project.to_dict() if project else None}
+        diag = await asyncio.to_thread(svc.get_project_diagnostics, project) if project else None
+        p_dict = project.to_dict() if project else None
+        if p_dict is not None and diag is not None:
+            p_dict["diagnostics"] = diag
+        return {"ok": True, "deploy": res, "project": p_dict, "diagnostics": diag}
+
+    @app.post("/api/projects/{project_id}/repair-hook")
+    async def repair_project_hook(project_id: str):
+        """Force-refresh pristine font bundles, FontGuard DLLs, and safe XUAT config, then rotate stale log."""
+        project = svc.global_store.get_project(project_id)
+        if not project:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        try:
+            if project.hook_deployed:
+                # Force font bundle re-sync by removing cached stamp before refresh
+                paths = get_xuat_paths(project.game_dir, project.loader)
+                stamp = paths["font_dir"] / ".ul10n_font_stamp"
+                if stamp.is_file():
+                    try:
+                        stamp.unlink()
+                    except OSError:
+                        pass
+                await asyncio.to_thread(svc.refresh_project_hook_config, project_id)
+                await asyncio.to_thread(svc.export_xuat_to_game, project_id)
+            else:
+                await asyncio.to_thread(svc.deploy_project_hook, project_id, project.loader)
+        except Exception as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        # Archive stale loader log so resolved runtime warnings clear immediately after repair
+        game_root = Path(project.game_dir)
+        log_path = (
+            game_root / "MelonLoader" / "Latest.log"
+            if (project.loader or "bepinex").lower() == "melonloader"
+            else game_root / "BepInEx" / "LogOutput.log"
+        )
+        if log_path.is_file():
+            try:
+                prev_log = log_path.with_suffix(".prev.log")
+                if prev_log.is_file():
+                    prev_log.unlink()
+                log_path.rename(prev_log)
+            except OSError:
+                pass
+
+        refreshed = svc.global_store.get_project(project_id) or project
+        diag = await asyncio.to_thread(svc.get_project_diagnostics, refreshed)
+        p_dict = refreshed.to_dict()
+        p_dict["is_unity"] = diag.get("is_unity", True)
+        p_dict["engine_hint"] = diag.get("engine_hint", "")
+        p_dict["non_ascii_path"] = diag.get("non_ascii_path", False)
+        p_dict["protection_warning"] = diag.get("protection_warning", "")
+        p_dict["diagnostics"] = diag
+        return {"ok": True, "project": p_dict, "diagnostics": diag}
 
     @app.post("/api/projects/{project_id}/uninstall")
     async def uninstall_project(project_id: str):
@@ -866,11 +919,14 @@ def create_app(
             try:
                 await asyncio.to_thread(svc.deploy_project_hook, project_id, project.loader)
                 auto_deployed = True
-            except Exception:
-                pass
+            except Exception as exc:
+                raise HTTPException(status_code=409, detail=f"启动前自动接入插件失败：{exc}") from exc
         else:
-            await asyncio.to_thread(svc.refresh_project_hook_config, project_id)
-            await asyncio.to_thread(svc.export_xuat_to_game, project_id)
+            try:
+                await asyncio.to_thread(svc.refresh_project_hook_config, project_id)
+                await asyncio.to_thread(svc.export_xuat_to_game, project_id)
+            except Exception as exc:
+                raise HTTPException(status_code=409, detail=f"启动前刷新字体或插件失败：{exc}") from exc
 
         # Pre-warm local translation engine asynchronously so first in-game live text never cold-stalls
         cfg = svc.settings()
@@ -2129,6 +2185,8 @@ def create_app(
                 svc.overlay.set_show_original(updated.overlay_show_original)
             except Exception:
                 pass
+        font_synced = False
+        font_sync_error = ""
         if (
             old.font_id != updated.font_id
             or old.cloud_concurrency != updated.cloud_concurrency
@@ -2138,9 +2196,15 @@ def create_app(
             if proj and proj.hook_deployed:
                 try:
                     await asyncio.to_thread(svc.refresh_project_hook_config, proj.id)
-                except Exception:
-                    pass
-        return {"settings": _mask_settings_dict(updated), "runtime": svc.runtime_status()}
+                    font_synced = (old.font_id != updated.font_id)
+                except Exception as exc:
+                    font_sync_error = str(exc)
+        return {
+            "settings": _mask_settings_dict(updated),
+            "runtime": svc.runtime_status(),
+            "font_synced": font_synced,
+            "font_sync_error": font_sync_error,
+        }
 
     @app.get("/api/runtime/presets")
     async def get_runtime_presets():

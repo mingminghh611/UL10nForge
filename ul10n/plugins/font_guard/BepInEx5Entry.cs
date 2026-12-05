@@ -6,11 +6,11 @@ using BepInEx;
 
 namespace UL10nForge.FontGuard
 {
-    [BepInPlugin("com.ul10nforge.fontguard", "UL10nForge FontGuard", "1.0.4")]
+    [BepInPlugin("com.ul10nforge.fontguard", "UL10nForge FontGuard", "1.0.6")]
     [BepInDependency("gravydevsupreme.xunity.autotranslator", BepInDependency.DependencyFlags.SoftDependency)]
     public sealed class FontGuardMonoPlugin : BaseUnityPlugin
     {
-        private static readonly double[] StartupDelaysSec = new double[] { 0.5, 2.2, 5.5 };
+        private static readonly double[] StartupDelaysSec = new double[] { 0.8, 2.5, 6.0, 12.0 };
         private bool _startupDone;
         private int _stepIndex;
         private DateTime _nextCheckUtc = DateTime.MinValue;
@@ -26,6 +26,23 @@ namespace UL10nForge.FontGuard
                 delegate(string msg) { Logger.LogInfo(msg); },
                 delegate(string msg) { Logger.LogWarning(msg); }
             );
+            try
+            {
+                string cfgPath = Path.Combine(Paths.ConfigPath, "ul10n_fontguard.ini");
+                FontGuardConfig cfg = FontGuardConfig.Load(cfgPath, Paths.GameRootPath);
+                FontGuardCore.Initialize(
+                    cfg,
+                    delegate(string msg) { Logger.LogInfo(msg); },
+                    delegate(string msg) { Logger.LogWarning(msg); }
+                );
+                if (cfg.EnableLegacyTextFix)
+                {
+                    FontGuardCore.InstallXUnityFontPatch();
+                }
+            }
+            catch
+            {
+            }
         }
 
         private void Start()

@@ -732,6 +732,35 @@ html, body {
   color: var(--warn);
   font-size: 12.5px;
   line-height: 1.5;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.protection-banner .banner-text {
+  flex: 1 1 280px;
+}
+
+.protection-banner .banner-fix-btn {
+  flex: 0 0 auto;
+  background: var(--warn);
+  color: #14120c;
+  border: none;
+  font-weight: 600;
+  padding: 5px 12px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.protection-banner .banner-fix-btn:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.protection-banner .banner-fix-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
 }
 
 .info-banner {

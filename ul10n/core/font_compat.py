@@ -441,12 +441,13 @@ def ensure_dual_schema_bundle(
     dst_bundle: Path,
     *,
     target_assembly: str = "",
+    require_legacy_schema: bool = True,
 ) -> bool:
-    """Copy `src_bundle` to `dst_bundle`, upgrading it to Dual-Schema (TMP 1.x + TMP 1.4/2.x/3.x) if needed.
+    """Copy `src_bundle` to `dst_bundle`, upgrading it to Dual-Schema (TMP 1.x + TMP 1.4/2.x/3.x) ONLY when needed.
 
-    Preserves all modern `m_Version = "1.1.0"` fields (`m_FaceInfo`, `m_CharacterTable`,
-    `m_GlyphTable`, `m_AtlasTextures`) while populating `m_fontInfo`, `m_glyphInfoList`,
-    and `atlas` so TMP 1.0–1.3 games (e.g. Unity 2019 TMP 1.3.0) deserialize all glyphs cleanly.
+    CRITICAL: On modern TMP (`modern_110`, Unity 2020/2021/2022/6000) with standard `Unity.TextMeshPro`,
+    preserve the pristine Unity-compiled AssetBundle byte-for-byte (`require_legacy_schema=False`) so
+    UnityPy LZ4 re-serialization never breaks Unity's native `AssetBundle.LoadFromFile`.
     Returns True if patched/rewritten, False if plain-copied as-is.
     """
     dst_bundle.parent.mkdir(parents=True, exist_ok=True)
@@ -454,6 +455,11 @@ def ensure_dual_schema_bundle(
         target_assembly
         and target_assembly.strip().lower() not in ("unity.textmeshpro.dll", "unity.textmeshpro")
     )
+
+    if not require_legacy_schema and not need_custom_asm:
+        if src_bundle.resolve() != dst_bundle.resolve():
+            shutil.copy2(src_bundle, dst_bundle)
+        return False
 
     try:
         import UnityPy
@@ -466,7 +472,7 @@ def ensure_dual_schema_bundle(
     changed = False
 
     for obj in env.objects:
-        if obj.type.name == "MonoBehaviour":
+        if require_legacy_schema and obj.type.name == "MonoBehaviour":
             try:
                 tr = obj.read_typetree()
             except Exception:
@@ -641,7 +647,7 @@ def font_stamp_signature(
     """Stable short fingerprint so `refresh_hook_config` skips redundant bundle rebuilds (<1ms)."""
     raw = json.dumps(
         {
-            "v": 3,
+            "v": 4,
             "font_id": font_id,
             "bundle": bundle_name,
             "schema": tmp_schema,

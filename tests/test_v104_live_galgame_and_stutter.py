@@ -247,7 +247,7 @@ def test_project_store_single_pass_stats_and_burst_throttle(tmp_path: Path):
 
 
 def test_recompiled_fontguard_v104_binaries_have_additive_scene_guard():
-    """All 3 shipped UL10nForge.FontGuard v1.0.4 DLLs must exist, embed RunSceneLoadedPass, and keep Mono lean."""
+    """All 3 shipped UL10nForge.FontGuard DLLs must exist, embed RunSceneLoadedPass, and keep Mono lean."""
     fg_dir = APP_ROOT / "ul10n" / "resources" / "font_guard"
     for name in (
         "UL10nForge.FontGuard.Mono.dll",
@@ -259,7 +259,7 @@ def test_recompiled_fontguard_v104_binaries_have_additive_scene_guard():
         raw = p.read_bytes()
         assert b"RunSceneLoadedPass" in raw
         assert b"IsAdditiveLoadMode" in raw
-        assert b"1.0.4" in raw
+        assert b"1.0.6" in raw
         if "Mono" in name:
             assert b"v2.0.50727" in raw
             assert b"System.Core" not in raw

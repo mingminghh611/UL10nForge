@@ -502,9 +502,37 @@ function renderWorkbench() {
     for (const iss of severeIssues.slice(0, 2)) {
       warnLines.push(`⚠ ${iss.title}：${iss.detail}`);
     }
+    const REPAIRABLE_CODES = new Set([
+      "font_bundle_load_failed",
+      "ugui_font_unstrip_failed",
+      "endpoint_init_failed",
+      "xuat_spam_shutdown",
+      "from_lang_mismatch",
+    ]);
+    const canRepair = isUnity && severeIssues.some((i) => REPAIRABLE_CODES.has(i.code));
     if (warnLines.length) {
-      protWarn.textContent = warnLines.join(" ｜ ");
+      protWarn.innerHTML = `<span class="banner-text">${escapeHtml(warnLines.join(" ｜ "))}</span>`
+        + (canRepair ? `<button type="button" class="btn btn-sm banner-fix-btn" id="btn-repair-hook">一键修复字体与插件</button>` : "");
       protWarn.hidden = false;
+      const fixBtn = $("#btn-repair-hook");
+      if (fixBtn) {
+        fixBtn.addEventListener("click", async () => {
+          sfx.tap();
+          fixBtn.disabled = true;
+          fixBtn.textContent = "修复中…";
+          try {
+            const res = await api(`/api/projects/${p.id}/repair-hook`, { method: "POST" });
+            if (res.project) state.project = res.project;
+            renderWorkbench();
+            sfx.save();
+            toast("已更新原厂字体包与 FontGuard 守护插件，重启游戏即可生效");
+          } catch (err) {
+            fixBtn.disabled = false;
+            fixBtn.textContent = "一键修复字体与插件";
+            toast(err.message, "err");
+          }
+        });
+      }
     } else {
       protWarn.hidden = true;
     }
@@ -1389,7 +1417,13 @@ function renderFontPicker() {
         state.settings = res.settings;
         renderFontPicker();
         sfx.save();
-        toast(`游戏显示字体已切换为「${opt.name}」`);
+        if (res.font_sync_error) {
+          toast(`字体已切换为「${opt.name}」，但同步到游戏失败：${res.font_sync_error}`, "err");
+        } else if (res.font_synced) {
+          toast(`游戏显示字体已切换为「${opt.name}」并同步到当前游戏（重启游戏生效）`);
+        } else {
+          toast(`游戏显示字体已切换为「${opt.name}」`);
+        }
       } catch (err) {
         toast(err.message, "err");
       }

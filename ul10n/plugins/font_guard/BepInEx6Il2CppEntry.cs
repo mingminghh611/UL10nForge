@@ -7,11 +7,11 @@ using Il2CppInterop.Runtime;
 
 namespace UL10nForge.FontGuard
 {
-    [BepInPlugin("com.ul10nforge.fontguard", "UL10nForge FontGuard", "1.0.4")]
+    [BepInPlugin("com.ul10nforge.fontguard", "UL10nForge FontGuard", "1.0.6")]
     [BepInDependency("gravydevsupreme.xunity.autotranslator", BepInDependency.DependencyFlags.SoftDependency)]
     public sealed class FontGuardIl2CppPlugin : BasePlugin
     {
-        private static readonly double[] StartupDelaysSec = new double[] { 0.6, 2.2, 5.5 };
+        private static readonly double[] StartupDelaysSec = new double[] { 0.8, 2.5, 6.0, 12.0 };
         private static int _tickStep;
         private static DateTime _nextTickUtc = DateTime.MinValue;
         private static MethodInfo _detachTickMi;
@@ -28,6 +28,12 @@ namespace UL10nForge.FontGuard
                     delegate(string msg) { Log.LogInfo(msg); },
                     delegate(string msg) { Log.LogWarning(msg); }
                 );
+                // Install XUnity FontHelper.GetTextFont(int) IL2CPP-safe patch immediately so even
+                // the very first UGUI Text translation cannot crash on stripped Font.CreateDynamicFontFromOSFont(string, int)!
+                if (cfg.EnableLegacyTextFix)
+                {
+                    FontGuardCore.InstallXUnityFontPatch();
+                }
                 // Hook scene loads & deferred main-thread startup ticks (never lock out during early Load()!)
                 HookSceneLoaded();
                 if (!HookDeferredStartupTick())

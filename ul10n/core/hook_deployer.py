@@ -74,6 +74,23 @@ def _select_kit_zips(kits_dir: Path, runtime_type: str, arch: str, loader: str) 
     )
 
 
+def _copy_file_checked(src: Path, dst: Path) -> None:
+    """Copy a file with a clear Chinese error if Windows reports it is locked by a running game."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        shutil.copy2(src, dst)
+    except PermissionError as exc:
+        raise RuntimeError(
+            f"无法更新 {dst.name}：文件正在被占用（游戏可能仍在运行，请先完全关闭游戏窗口后再重试）。"
+        ) from exc
+    except OSError as exc:
+        if getattr(exc, "winerror", None) in (5, 32, 33):
+            raise RuntimeError(
+                f"无法更新 {dst.name}：文件正在被占用（游戏可能仍在运行，请先完全关闭游戏窗口后再重试）。"
+            ) from exc
+        raise
+
+
 def _safe_extract_zip(
     zip_path: Path, dest_root: Path, *, skip_existing: bool = False
 ) -> tuple[list[str], list[str]]:
@@ -93,14 +110,25 @@ def _safe_extract_zip(
             if not rel or ".." in Path(rel).parts:
                 raise ValueError(f"压缩包包含不安全路径：{info.filename}")
             target = (root / rel).resolve()
-            if not str(target).startswith(str(root)):
+            if not target.is_relative_to(root):
                 raise ValueError(f"压缩包路径逃逸：{info.filename}")
             existed = target.exists()
             if skip_existing and existed:
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(info, "r") as src, target.open("wb") as dst:
-                shutil.copyfileobj(src, dst)
+            try:
+                with zf.open(info, "r") as src, target.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+            except PermissionError as exc:
+                raise RuntimeError(
+                    f"无法写入 {target.name}：文件正在被占用（请先完全关闭游戏窗口后再重试）。"
+                ) from exc
+            except OSError as exc:
+                if getattr(exc, "winerror", None) in (5, 32, 33):
+                    raise RuntimeError(
+                        f"无法写入 {target.name}：文件正在被占用（请先完全关闭游戏窗口后再重试）。"
+                    ) from exc
+                raise
             written.append(rel)
             if not existed:
                 created.append(rel)
@@ -290,7 +318,7 @@ def _sync_fast_endpoint_dll(
     existed = dst.exists()
     dst.parent.mkdir(parents=True, exist_ok=True)
     if (not existed) or (dst.stat().st_size != src.stat().st_size) or (dst.read_bytes() != src.read_bytes()):
-        shutil.copy2(src, dst)
+        _copy_file_checked(src, dst)
     return True, [rel], ([] if existed else [rel])
 
 
@@ -399,7 +427,12 @@ def _sync_fonts_and_guard(
         bundle_dst = paths["font_dir"] / bundle_name
         existed = bundle_dst.exists()
         if (not existed) or (prev_stamp != cur_stamp):
-            ensure_dual_schema_bundle(bundle_src, bundle_dst, target_assembly=profile.tmp_assembly)
+            ensure_dual_schema_bundle(
+                bundle_src,
+                bundle_dst,
+                target_assembly=profile.tmp_assembly,
+                require_legacy_schema=(profile.tmp_schema != "modern_110"),
+            )
         rel = bundle_dst.relative_to(game_dir).as_posix()
         written.append(rel)
         if not existed:
@@ -419,7 +452,7 @@ def _sync_fonts_and_guard(
         ttf_dst = paths["font_dir"] / ttf_src.name
         existed = ttf_dst.exists()
         if (not existed) or (ttf_dst.stat().st_size != ttf_src.stat().st_size):
-            shutil.copy2(ttf_src, ttf_dst)
+            _copy_file_checked(ttf_src, ttf_dst)
         rel_ttf = ttf_dst.relative_to(game_dir).as_posix()
         written.append(rel_ttf)
         if not existed:
@@ -464,7 +497,7 @@ def _sync_fonts_and_guard(
         fg_existed = fg_dst.exists()
         fg_dst.parent.mkdir(parents=True, exist_ok=True)
         if (not fg_existed) or (fg_dst.stat().st_size != fg_src.stat().st_size) or (fg_dst.read_bytes() != fg_src.read_bytes()):
-            shutil.copy2(fg_src, fg_dst)
+            _copy_file_checked(fg_src, fg_dst)
         written.append(fg_rel)
         if not fg_existed:
             created.append(fg_rel)
@@ -761,8 +794,9 @@ def refresh_hook_config(
 
 def _prune_empty_parents(start: Path, stop_root: Path) -> None:
     """Remove empty directories upward until `stop_root`, never touching non-empty user mod dirs."""
-    cur = start
-    while cur != stop_root and str(cur).startswith(str(stop_root)):
+    cur = start.resolve()
+    stop = stop_root.resolve()
+    while cur != stop and cur.is_relative_to(stop):
         if cur.is_dir():
             try:
                 if any(cur.iterdir()):
@@ -788,7 +822,7 @@ def uninstall_hook(game_dir: str | Path, manifest: dict[str, Any] | None) -> int
 
     for rel in dict.fromkeys(files_to_remove):
         target = (root / rel).resolve()
-        if not str(target).startswith(str(root)):
+        if not target.is_relative_to(root):
             continue
         if target.is_file():
             try:
@@ -920,7 +954,12 @@ def build_standalone_patch_zip(
         use_u6_os = _should_prefer_unity6_os_fallback(profile)
         if bundle_name and bundle_src is not None and bundle_src.is_file():
             staged_bundle = stage / bundle_name
-            ensure_dual_schema_bundle(bundle_src, staged_bundle, target_assembly=profile.tmp_assembly)
+            ensure_dual_schema_bundle(
+                bundle_src,
+                staged_bundle,
+                target_assembly=profile.tmp_assembly,
+                require_legacy_schema=(profile.tmp_schema != "modern_110"),
+            )
             rel = f"{font_prefix}/{bundle_name}"
             out_zf.write(staged_bundle, arcname=rel)
             added.add(rel)
@@ -1206,6 +1245,22 @@ def inspect_hook_diagnostics(
                 "severity": "warn",
                 "title": "实时翻译接口曾连续报错",
                 "detail": "请检查翻译引擎是否已就绪，若使用云端 API 请在设置页点击「测试连通」确认 Key 与网络正常。",
+            })
+
+        if "Could not load asset bundle while loading font" in log_text or "Could not load fallback font for TextMesh Pro" in log_text:
+            issues.append({
+                "code": "font_bundle_load_failed",
+                "severity": "error",
+                "title": "上次运行时中文字体包加载失败（可能导致方块缺字）",
+                "detail": "日志记录 TextMesh Pro 字体包加载失败。请点击「启动游戏」自动刷新最新版原厂字体包与 FontGuard 守护插件。",
+            })
+
+        if "CreateDynamicFontFromOSFont" in log_text and "Method unstripping failed" in log_text:
+            issues.append({
+                "code": "ugui_font_unstrip_failed",
+                "severity": "error",
+                "title": "上次运行时 UGUI 系统字体接口被 IL2CPP 裁剪导致报错/缺字",
+                "detail": "日志记录 UnityEngine.Font.CreateDynamicFontFromOSFont 被裁剪。请点击「启动游戏」自动部署最新版 FontGuard 热修补插件以彻底修复。",
             })
 
     # Also check deployed AutoTranslatorConfig.ini for stale FromLanguage=en on Japanese-named folder
