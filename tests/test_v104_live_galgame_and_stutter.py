@@ -259,7 +259,7 @@ def test_recompiled_fontguard_v104_binaries_have_additive_scene_guard():
         raw = p.read_bytes()
         assert b"RunSceneLoadedPass" in raw
         assert b"IsAdditiveLoadMode" in raw
-        assert b"1.0.6" in raw
+        assert b"1.0.7" in raw
         if "Mono" in name:
             assert b"v2.0.50727" in raw
             assert b"System.Core" not in raw

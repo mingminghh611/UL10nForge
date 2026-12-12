@@ -11,24 +11,24 @@ DEFAULT_FONT_ID = "notoserif"
 _BUILTIN_META: dict[str, dict[str, str]] = {
     "notoserif": {
         "name": "思源宋体",
-        "tag": "经典衬线",
-        "desc": "端庄沉稳，适合暗黑奇幻、悬疑恐怖与复古剧情",
+        "tag": "衬线",
+        "desc": "Noto Serif CJK · 8,361 字",
         "preview_ttf": "NotoSerifCJKsc-Medium.ttf",
         "bundle_prefix": "notoserif_sdf",
         "ugui_font": "Microsoft YaHei",
     },
     "lxgwwenkai": {
         "name": "霞鹜文楷",
-        "tag": "温润手写",
-        "desc": "柔和自然、长文阅读舒适，适合视觉小说与剧情 RPG",
+        "tag": "楷体",
+        "desc": "LXGW WenKai · 8,361 字",
         "preview_ttf": "LXGWWenKai-Regular.ttf",
         "bundle_prefix": "lxgwwenkai_sdf",
         "ugui_font": "KaiTi",
     },
     "fusionpixel": {
         "name": "缝合像素",
-        "tag": "复古点阵",
-        "desc": "锐利 10px 点阵风格，适合像素独立与复古横版游戏",
+        "tag": "10px 点阵",
+        "desc": "Fusion Pixel · 6,479 字",
         "preview_ttf": "fusion-pixel-10px-monospaced-zh_hans.ttf",
         "bundle_prefix": "fusionpixel_sdf",
         "ugui_font": "Microsoft YaHei",
@@ -158,11 +158,22 @@ def resolve_bundle_file(app_root: Path, unity_version: str, font_id: str | None 
     if exact.is_file():
         return exact, opt
 
-    # Fallback gracefully across available versions for this font (prefer closest older/compatible)
-    for ver in ("u2022", "u2021", "u2019", "u6000"):
-        cand = bundles_dir / f"{opt.bundle_prefix}_{ver}"
-        if cand.is_file():
-            return cand, opt
+    # Fallback gracefully across available OLDER/COMPATIBLE versions only (AssetBundles are forward-only!)
+    from ul10n.core.game_detector import _TMP_BUNDLE_SUFFIXES_BY_MIN_VERSION, _parse_unity_tuple
+
+    ver_tuple = _parse_unity_tuple(unity_version)
+    if ver_tuple is not None:
+        for min_ver, ver_tag in _TMP_BUNDLE_SUFFIXES_BY_MIN_VERSION:
+            if ver_tuple < min_ver:
+                continue
+            cand = bundles_dir / f"{opt.bundle_prefix}_{ver_tag}"
+            if cand.is_file():
+                return cand, opt
+    else:
+        for ver_tag in ("u2019", "u2021", "u2022"):
+            cand = bundles_dir / f"{opt.bundle_prefix}_{ver_tag}"
+            if cand.is_file():
+                return cand, opt
 
     # Final fallback to default font bundle if selected font has no bundle files on disk
     if opt.id != DEFAULT_FONT_ID:

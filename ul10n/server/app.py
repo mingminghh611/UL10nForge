@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
+import logging
+import re
 import secrets
 import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -57,6 +61,78 @@ from ul10n.server.state import AppServices
 
 _MASK_PREFIX = "••••"
 _LOCAL_ORIGINS = frozenset({"127.0.0.1", "localhost", "::1"})
+_LOG = logging.getLogger(__name__)
+_PICKER_LOCK = threading.Lock()
+_OVERLAY_INIT_LOCK = threading.Lock()
+_MAX_XUAT_BATCH_ITEMS = 64
+_MAX_XUAT_ITEM_CHARS = 8192
+_MAX_XUAT_BODY_BYTES = 512 * 1024
+
+
+def _url_origin(url: str) -> tuple[str, str, int] | None:
+    """Return normalized `(scheme, hostname, port)` or None if invalid."""
+    raw = (url or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").casefold()
+    if scheme not in ("http", "https") or not host:
+        return None
+    try:
+        port = parsed.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        return None
+    return (scheme, host, port)
+
+
+def _validate_api_base_url(url: str) -> str:
+    """Validate external/local LLM base URL against invalid schemes, invisible chars, embedded creds, and SSRF."""
+    raw = (url or "").strip()
+    if not raw:
+        raise ValueError("接口地址不能为空")
+    if re.search(r"[\x00-\x1f\x7f\u200b-\u200f\ufeff]", raw):
+        raise ValueError("接口地址包含非法不可见或控制字符")
+    try:
+        parsed = urlparse(raw)
+    except ValueError as exc:
+        raise ValueError("接口地址格式无效") from exc
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise ValueError("接口地址必须以 http:// 或 https:// 开头并包含有效主机名")
+    if parsed.username or parsed.password:
+        raise ValueError("接口地址不允许内嵌用户名或密码，请使用 API Key 字段")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("接口地址端口号无效") from exc
+    host = parsed.hostname.rstrip(".").casefold()
+    if not host or host in ("metadata.google.internal", "metadata.goog", "metadata.azure.com", "instance-data"):
+        raise ValueError(f"拒绝访问受限地址：{host or parsed.hostname}")
+    # Reject obfuscated integer/hex/octal/shortened IPv4 literals (e.g. 2852039166, 0xa9fea9fe, 169.254.43518, 0251.0376...)
+    parts = host.split(".")
+    if all(re.fullmatch(r"(?:0x[0-9a-f]+|0[0-7]+|\d+)", p) for p in parts):
+        if len(parts) != 4 or any(re.fullmatch(r"0x[0-9a-f]+|0[0-7]+", p) for p in parts):
+            raise ValueError(f"拒绝访问受限地址：{host}")
+    try:
+        ip = ipaddress.ip_address(host)
+        mapped = getattr(ip, "ipv4_mapped", None)
+        for cand in (ip, mapped):
+            if cand is not None and (cand.is_link_local or cand.is_unspecified or cand.is_multicast):
+                raise ValueError(f"拒绝访问受限地址：{host}")
+    except ValueError as exc:
+        if "拒绝访问受限地址" in str(exc):
+            raise
+    return raw
+
+
+def _safe_parse_host(raw_host: str) -> str | None:
+    try:
+        return (urlparse(f"http://{raw_host}").hostname or "").casefold() or None
+    except ValueError:
+        return None
 
 
 class OpenProjectReq(BaseModel):
@@ -199,19 +275,38 @@ def _mask_settings_dict(settings: AppSettings) -> dict[str, Any]:
 
 
 def _pick_folder_native() -> str:
-    """Open Windows native folder picker via stdlib tkinter (zero extra dependencies)."""
-    import tkinter as tk
-    from tkinter import filedialog
+    """Open Windows native folder picker in an isolated short-lived subprocess.
 
-    root = tk.Tk()
-    root.withdraw()
+    Avoids multi-threaded `tk.Tk()` / `Tcl_AsyncDelete` crashes when the in-game
+    overlay HUD is running its own Tkinter mainloop in the same process.
+    """
+    if not _PICKER_LOCK.acquire(blocking=False):
+        return ""
+    script = (
+        "import tkinter as tk; from tkinter import filedialog; "
+        "r = tk.Tk(); r.withdraw(); "
+        "try: r.attributes('-topmost', True)\n"
+        "except Exception: pass\n"
+        "p = filedialog.askdirectory(title='选择 Unity 游戏文件夹') or ''; "
+        "r.destroy(); print(p, end='')"
+    )
     try:
-        root.attributes("-topmost", True)
-    except Exception:
-        pass
-    selected = filedialog.askdirectory(title="选择 Unity 游戏文件夹")
-    root.destroy()
-    return selected or ""
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+        res = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=180,
+            creationflags=flags,
+        )
+        return (res.stdout or "").strip() if res.returncode == 0 else ""
+    except Exception as exc:
+        _LOG.warning("Native folder picker failed: %s", exc)
+        return ""
+    finally:
+        _PICKER_LOCK.release()
 
 
 def _content_disposition(filename: str) -> str:
@@ -231,6 +326,9 @@ def create_app(
     app_root: str | Path | None = None,
     data_dir: str | Path | None = None,
     services: AppServices | None = None,
+    *,
+    allow_remote: bool = False,
+    bind_host: str | None = None,
 ) -> FastAPI:
     root_path = Path(app_root).resolve() if app_root else Path(__file__).resolve().parents[2]
     svc = services or AppServices(root_path, data_dir=data_dir)
@@ -246,63 +344,70 @@ def create_app(
     app.state.services = svc
     app.state.session_token = session_token
 
-    # Defense-in-depth local security guard: blocks DNS rebinding, CSRF forms, and cross-site API writes
+    # Defense-in-depth local security guard: blocks DNS rebinding, CSRF forms, and cross-site API/XUAT abuse
     @app.middleware("http")
     async def local_origin_guard(request: Request, call_next):
         client_host = (request.client.host if request.client else "") or ""
         is_testclient = client_host == "testclient"
+        path = request.url.path
 
-        # 1. Host header check on /api/* (blocks DNS rebinding attacks against local port)
-        if request.url.path.startswith("/api/"):
+        # 1. Fail-closed Host header check on /, /api/*, and /xuat/* (blocks DNS rebinding)
+        req_host: str | None = None
+        specific_bind = (bind_host or "").strip().casefold()
+        if specific_bind in ("", "0.0.0.0", "::", "*"):
+            specific_bind = ""
+        if path == "/" or path.startswith("/api/") or path.startswith("/xuat/"):
             raw_host = (request.headers.get("host") or "").strip()
-            if raw_host:
-                parsed_host = (urlparse(f"http://{raw_host}").hostname or "").casefold()
-                allowed_hosts = _LOCAL_ORIGINS | ({"testserver"} if is_testclient else set())
-                if parsed_host and parsed_host not in allowed_hosts:
-                    return JSONResponse(
-                        status_code=403,
-                        content={"detail": "拒绝来自非本机 Host 的请求"},
-                    )
+            parsed_host = _safe_parse_host(raw_host) if raw_host else None
+            req_host = parsed_host
+            allowed_hosts = _LOCAL_ORIGINS | ({"testserver"} if is_testclient else set())
+            if allow_remote and specific_bind:
+                allowed_hosts = allowed_hosts | {specific_bind}
+            if not parsed_host:
+                return JSONResponse(status_code=400, content={"detail": "缺少或非法的 Host 请求头"})
+            if (not allow_remote or specific_bind) and parsed_host not in allowed_hosts:
+                return JSONResponse(status_code=403, content={"detail": "拒绝来自非本机 Host 的请求"})
 
-        # 2. Mutating /api/* checks: Origin, Referer, Sec-Fetch-Site, and browser session token
-        if request.url.path.startswith("/api/") and request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        # 2. Cross-site guard on mutating /api/* AND all /xuat/* requests
+        is_api_write = path.startswith("/api/") and request.method in ("POST", "PUT", "PATCH", "DELETE")
+        is_xuat_req = path.startswith("/xuat/")
+        if is_api_write or is_xuat_req:
+            allowed_origins = _LOCAL_ORIGINS | ({req_host} if (allow_remote and req_host) else set())
             origin = request.headers.get("origin")
             if origin:
-                host = (urlparse(origin).hostname or "").casefold()
-                if host not in _LOCAL_ORIGINS:
-                    return JSONResponse(
-                        status_code=403,
-                        content={"detail": "拒绝来自非本机页面的跨站请求"},
-                    )
+                try:
+                    o_host = (urlparse(origin).hostname or "").casefold()
+                except ValueError:
+                    o_host = ""
+                if o_host not in allowed_origins:
+                    return JSONResponse(status_code=403, content={"detail": "拒绝来自非本机页面的跨站请求"})
             referer = request.headers.get("referer")
             if referer:
-                ref_host = (urlparse(referer).hostname or "").casefold()
-                if ref_host not in _LOCAL_ORIGINS:
-                    return JSONResponse(
-                        status_code=403,
-                        content={"detail": "拒绝来自非本机来源页面的跨站请求"},
-                    )
+                try:
+                    ref_host = (urlparse(referer).hostname or "").casefold()
+                except ValueError:
+                    ref_host = ""
+                if ref_host not in allowed_origins:
+                    return JSONResponse(status_code=403, content={"detail": "拒绝来自非本机来源页面的跨站请求"})
             fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
             if fetch_site and fetch_site not in ("same-origin", "none"):
-                return JSONResponse(
-                    status_code=403,
-                    content={"detail": "拒绝跨站浏览器写请求"},
-                )
-            is_browser_req = bool(
-                origin or referer or request.headers.get("sec-fetch-mode")
-            )
-            if is_browser_req and not is_testclient:
-                provided_tok = (request.headers.get("x-ul10n-token") or "").strip()
-                if not secrets.compare_digest(provided_tok, session_token):
-                    return JSONResponse(
-                        status_code=403,
-                        content={"detail": "本地会话令牌校验失败，请刷新页面后重试"},
-                    )
+                return JSONResponse(status_code=403, content={"detail": "拒绝跨站浏览器请求"})
+            if is_api_write:
+                is_browser_req = bool(origin or referer or request.headers.get("sec-fetch-mode"))
+                if is_browser_req and not is_testclient:
+                    provided_tok = (request.headers.get("x-ul10n-token") or "").strip()
+                    if not secrets.compare_digest(provided_tok, session_token):
+                        return JSONResponse(
+                            status_code=403,
+                            content={"detail": "本地会话令牌校验失败，请刷新页面后重试"},
+                        )
 
         response = await call_next(request)
-        if request.url.path == "/" or request.url.path.startswith("/static/"):
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        if path == "/" or path.startswith("/static/"):
             response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
             response.headers["Pragma"] = "no-cache"
+            response.headers.setdefault("X-Frame-Options", "DENY")
         return response
 
     web_dir = Path(__file__).resolve().parents[1] / "web"
@@ -624,8 +729,9 @@ def create_app(
                         "from_cache": False,
                     },
                 )
-        except Exception:
-            return None
+        except Exception as exc:
+            _LOG.warning("Cloud live micro-batch failed, returning original texts without retry storm: %s", exc)
+            return [resolved[i] if resolved[i] is not None else items[i] for i in range(len(items))]
         finally:
             if client and not getattr(client, "_pooled", False):
                 client.close()
@@ -650,7 +756,7 @@ def create_app(
         to_lang: str = Query(default="zh", alias="to"),
     ):
         _ = (from_lang, to_lang)
-        translated = await asyncio.to_thread(_handle_xuat_text, project_id, text)
+        translated = await asyncio.to_thread(_handle_xuat_text, project_id, (text or "")[:_MAX_XUAT_ITEM_CHARS])
         return PlainTextResponse(_deliver_xuat_text(project_id, translated))
 
     @app.post("/xuat/translate")
@@ -658,6 +764,8 @@ def create_app(
     async def xuat_translate_post(request: Request, project_id: str | None = None):
         ctype = (request.headers.get("content-type") or "").lower()
         raw_bytes = await request.body()
+        if len(raw_bytes) > _MAX_XUAT_BODY_BYTES:
+            raise HTTPException(status_code=413, detail="实时翻译请求体过大")
         raw_text = raw_bytes.decode("utf-8", errors="replace")
         body: Any = None
         if "application/json" in ctype or raw_text.lstrip().startswith('{"texts":') or raw_text.lstrip().startswith('{"text":'):
@@ -667,21 +775,23 @@ def create_app(
                 body = None
         if isinstance(body, dict):
             if isinstance(body.get("texts"), list):
-                items = [str(item) for item in body["texts"]]
+                if len(body["texts"]) > _MAX_XUAT_BATCH_ITEMS:
+                    raise HTTPException(status_code=413, detail="单次批量实时翻译条数超限")
+                items = [str(item)[:_MAX_XUAT_ITEM_CHARS] for item in body["texts"]]
                 # Try cloud micro-batching for 2+ uncached lines (speaker + dialogue in 1 single RTT!)
                 if len(items) >= 2:
                     batched = await asyncio.to_thread(_handle_xuat_batch_cloud, project_id, items)
                     if batched is not None:
                         return {"translations": [_deliver_xuat_text(project_id, s) for s in batched]}
-                # Run remaining / local items concurrently so inventory/skill screens appear fast
+                # Run remaining / local items concurrently (bounded by batch cap)
                 tasks = [asyncio.to_thread(_handle_xuat_text, project_id, t) for t in items]
                 results = await asyncio.gather(*tasks)
                 return {"translations": [_deliver_xuat_text(project_id, s) for s in results]}
             if "text" in body:
-                text = str(body.get("text") or "")
+                text = str(body.get("text") or "")[:_MAX_XUAT_ITEM_CHARS]
                 translated = await asyncio.to_thread(_handle_xuat_text, project_id, text)
                 return {"translation": _deliver_xuat_text(project_id, translated)}
-        translated = await asyncio.to_thread(_handle_xuat_text, project_id, raw_text)
+        translated = await asyncio.to_thread(_handle_xuat_text, project_id, raw_text[:_MAX_XUAT_ITEM_CHARS])
         return PlainTextResponse(_deliver_xuat_text(project_id, translated))
 
     # ── Projects & Hook Management ────────────────────────────────────────
@@ -761,7 +871,14 @@ def create_app(
 
     @app.delete("/api/projects/{project_id}")
     async def delete_project(project_id: str):
-        await asyncio.to_thread(svc.remove_project, project_id)
+        if not svc.global_store.get_project(project_id):
+            raise HTTPException(status_code=404, detail="项目不存在")
+        try:
+            await asyncio.to_thread(svc.remove_project, project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"ok": True}
 
     @app.post("/api/projects/{project_id}/clear")
@@ -1176,12 +1293,13 @@ def create_app(
 
         cfg = svc.settings()
         svc.put_cached_entry(project_id, entry)
-        if req.translation is not None and entry.translation.strip():
-            _, _, matcher = svc.get_live_translation_bundle(project_id)
-            if not matcher.has_project_hit(entry.original):
-                svc.global_store.put_memory(
-                    entry.original, entry.translation.strip(), cfg.target_lang, source="manual"
-                )
+        if req.translation is not None:
+            if entry.translation.strip():
+                _, _, matcher = svc.get_live_translation_bundle(project_id)
+                if not matcher.has_project_hit(entry.original):
+                    svc.global_store.put_memory(
+                        entry.original, entry.translation.strip(), cfg.target_lang, source="manual"
+                    )
             paths = get_xuat_paths(project.game_dir, project.loader)
             if cfg.auto_sync_xuat and (project.hook_deployed or paths["translation_dir"].is_dir()):
                 await asyncio.to_thread(svc.export_xuat_to_game, project_id)
@@ -1253,11 +1371,16 @@ def create_app(
 
     @app.delete("/api/projects/{project_id}/entries/{entry_id}")
     async def delete_entry(project_id: str, entry_id: int):
-        if not svc.global_store.get_project(project_id):
+        project = svc.global_store.get_project(project_id)
+        if not project:
             raise HTTPException(status_code=404, detail="项目不存在")
         store = svc.project_store(project_id)
         store.delete_entry(entry_id)
         svc.invalidate_entry_cache(project_id)
+        cfg = svc.settings()
+        paths = get_xuat_paths(project.game_dir, project.loader)
+        if cfg.auto_sync_xuat and (project.hook_deployed or paths["translation_dir"].is_dir()):
+            await asyncio.to_thread(svc.export_xuat_to_game, project_id)
         return {"ok": True, "stats": store.stats()}
 
     # ── Shared Concurrent Batch Translation Helper ────────────────────────
@@ -1841,17 +1964,18 @@ def create_app(
 
     @app.post("/api/overlay/toggle")
     async def overlay_toggle():
-        if svc.overlay is None:
-            from ul10n.overlay.hud import InGameOverlayHUD
+        with _OVERLAY_INIT_LOCK:
+            if svc.overlay is None:
+                from ul10n.overlay.hud import InGameOverlayHUD
 
-            cfg = svc.settings()
-            hk = cfg.overlay_hotkey or "Alt+L"
-            svc.overlay = InGameOverlayHUD(
-                svc,
-                hotkey_label=hk,
-                show_original=cfg.overlay_show_original,
-            )
-            svc.overlay.start()
+                cfg = svc.settings()
+                hk = cfg.overlay_hotkey or "Alt+L"
+                svc.overlay = InGameOverlayHUD(
+                    svc,
+                    hotkey_label=hk,
+                    show_original=cfg.overlay_show_original,
+                )
+                svc.overlay.start()
         visible = svc.overlay.toggle()
         return {
             "ok": True,
@@ -2090,9 +2214,10 @@ def create_app(
     @app.patch("/api/memory/{src_hash}")
     async def update_memory_item(src_hash: str, payload: dict[str, Any]):
         tr = str((payload or {}).get("translation") or "").strip()
+        target_lang = str((payload or {}).get("target_lang") or "").strip() or None
         if not tr:
             raise HTTPException(status_code=400, detail="译文不能为空")
-        updated = svc.global_store.update_memory(src_hash, tr)
+        updated = svc.global_store.update_memory(src_hash, tr, target_lang=target_lang)
         if not updated:
             raise HTTPException(status_code=404, detail="记忆条目不存在")
         return {"item": updated}
@@ -2103,8 +2228,8 @@ def create_app(
         return {"ok": True, "removed": removed}
 
     @app.delete("/api/memory/{src_hash}")
-    async def delete_memory(src_hash: str):
-        svc.global_store.delete_memory(src_hash)
+    async def delete_memory(src_hash: str, target_lang: str | None = None):
+        svc.global_store.delete_memory(src_hash, target_lang=(target_lang or "").strip() or None)
         return {"ok": True}
 
     # ── Settings, Fonts & Runtime ─────────────────────────────────────────
@@ -2135,25 +2260,47 @@ def create_app(
     async def save_settings(payload: dict[str, Any]):
         old = svc.settings()
         merged = old.to_dict()
-        for k, v in payload.items():
+        # Deterministic ordering: process translate_role before reason_role so inheritance checks are consistent
+        ordered_items = sorted(
+            payload.items(),
+            key=lambda kv: 0 if kv[0] == "translate_role" else (1 if kv[0] == "reason_role" else 2),
+        )
+        for k, v in ordered_items:
             if k not in merged:
                 continue
             if k in ("translate_role", "reason_role") and isinstance(v, dict):
                 role_merged = dict(merged[k])
                 old_key = str(role_merged.get("api_key") or "")
+                old_origin = _url_origin(str(role_merged.get("base_url") or ""))
+                new_base = str(v.get("base_url", role_merged.get("base_url", "")) or "").strip()
+                new_origin = _url_origin(new_base)
+                if new_base:
+                    try:
+                        _validate_api_base_url(new_base)
+                    except ValueError as exc:
+                        raise HTTPException(status_code=400, detail=str(exc)) from exc
                 for rk, rv in v.items():
                     if rk == "api_key":
                         sval = str(rv or "").strip()
-                        # Preserve stored key if client submits the masked placeholder
+                        # Preserve stored key ONLY when target origin matches stored origin (prevents key exfiltration)
                         if sval.startswith(_MASK_PREFIX):
-                            if not old_key and k == "reason_role":
-                                tr_key = str(merged.get("translate_role", {}).get("api_key") or "")
-                                if tr_key and sval == _mask_key(tr_key):
+                            if old_key and new_origin is not None and old_origin == new_origin:
+                                continue
+                            if not old_key and k == "reason_role" and new_origin is not None:
+                                tr_role = merged.get("translate_role", {})
+                                tr_key = str(tr_role.get("api_key") or "")
+                                tr_origin = _url_origin(str(tr_role.get("base_url") or ""))
+                                if tr_key and sval == _mask_key(tr_key) and new_origin == tr_origin:
                                     role_merged["api_key"] = tr_key
+                                    continue
+                            role_merged["api_key"] = ""
                             continue
                         role_merged["api_key"] = sval
                     elif rk in role_merged:
                         role_merged[rk] = rv
+                # Also drop old key if base_url origin changed (or became unset) and caller omitted api_key
+                if "api_key" not in v and old_key and new_origin != old_origin:
+                    role_merged["api_key"] = ""
                 merged[k] = role_merged
             else:
                 merged[k] = v
@@ -2218,13 +2365,23 @@ def create_app(
             key = (req.api_key or "").strip()
             if req.role == "reason" and not base_url:
                 base_url = cfg.translate_role.base_url
+            base_url = _validate_api_base_url(base_url)
+            req_origin = _url_origin(base_url)
+            tr_origin = _url_origin(cfg.translate_role.base_url)
+            rs_origin = _url_origin(cfg.reason_role.base_url)
             if key.startswith(_MASK_PREFIX):
-                key = (
-                    cfg.translate_role.api_key
-                    if req.role == "translate"
-                    else (cfg.reason_role.api_key or cfg.translate_role.api_key)
-                )
-            elif not key and req.role == "reason" and base_url.rstrip("/") == cfg.translate_role.base_url.rstrip("/"):
+                if req.role == "translate":
+                    if req_origin != tr_origin:
+                        raise ValueError("接口地址已变更，请重新输入对应的 API Key")
+                    key = cfg.translate_role.api_key
+                else:
+                    if cfg.reason_role.api_key and req_origin == rs_origin:
+                        key = cfg.reason_role.api_key
+                    elif cfg.translate_role.api_key and req_origin == tr_origin:
+                        key = cfg.translate_role.api_key
+                    else:
+                        raise ValueError("接口地址已变更，请重新输入对应的 API Key")
+            elif not key and req.role == "reason" and req_origin is not None and req_origin == tr_origin:
                 key = cfg.translate_role.api_key
             return fetch_available_models(base_url, key)
 
@@ -2274,9 +2431,23 @@ def create_app(
                     model = model or cfg.translate_role.model
                 if not base_url or not model:
                     raise ValueError("请填写接口地址和模型名称")
+                base_url = _validate_api_base_url(base_url)
+                req_origin = _url_origin(base_url)
+                tr_origin = _url_origin(cfg.translate_role.base_url)
+                rs_origin = _url_origin(cfg.reason_role.base_url)
                 if key.startswith(_MASK_PREFIX):
-                    key = cfg.translate_role.api_key if req.role == "translate" else (cfg.reason_role.api_key or cfg.translate_role.api_key)
-                elif not key and req.role == "reason" and base_url.rstrip("/") == cfg.translate_role.base_url.rstrip("/"):
+                    if req.role == "translate":
+                        if req_origin != tr_origin:
+                            raise ValueError("接口地址已变更，请重新输入对应的 API Key")
+                        key = cfg.translate_role.api_key
+                    else:
+                        if cfg.reason_role.api_key and req_origin == rs_origin:
+                            key = cfg.reason_role.api_key
+                        elif cfg.translate_role.api_key and req_origin == tr_origin:
+                            key = cfg.translate_role.api_key
+                        else:
+                            raise ValueError("接口地址已变更，请重新输入对应的 API Key")
+                elif not key and req.role == "reason" and req_origin is not None and req_origin == tr_origin:
                     key = cfg.translate_role.api_key
                 client = LLMClient(base_url, key, model, timeout=20.0, max_retries=1)
             else:

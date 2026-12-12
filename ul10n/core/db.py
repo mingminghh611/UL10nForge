@@ -34,6 +34,10 @@ def _hash_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
 
 
+def _escape_like(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def project_id_for_dir(game_dir: str | Path) -> str:
     norm = str(Path(game_dir).resolve()).casefold()
     return hashlib.md5(norm.encode("utf-8")).hexdigest()[:12]
@@ -144,50 +148,57 @@ class GlobalStore:
     def upsert_project(self, project: GameProject) -> GameProject:
         now = _now()
         with self._lock:
-            existing = self.conn.execute(
-                "SELECT created_at, hook_deployed, loader, source_lang FROM projects WHERE id=?",
-                (project.id,),
-            ).fetchone()
-            created_at = existing["created_at"] if existing else (project.created_at or now)
-            src_lang = project.source_lang or (existing["source_lang"] if existing else "auto") or "auto"
-            self.conn.execute(
-                """
-                INSERT INTO projects(
-                    id, name, game_dir, runtime_type, arch, unity_version,
-                    loader, hook_deployed, last_opened, created_at, source_lang
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
-                ON CONFLICT(id) DO UPDATE SET
-                    name=excluded.name,
-                    game_dir=excluded.game_dir,
-                    runtime_type=excluded.runtime_type,
-                    arch=excluded.arch,
-                    unity_version=excluded.unity_version,
-                    loader=excluded.loader,
-                    hook_deployed=excluded.hook_deployed,
-                    last_opened=excluded.last_opened,
-                    source_lang=excluded.source_lang
-                """,
-                (
-                    project.id,
-                    project.name,
-                    project.game_dir,
-                    project.runtime_type,
-                    project.arch,
-                    project.unity_version,
-                    project.loader,
-                    int(project.hook_deployed),
-                    now,
-                    created_at,
-                    src_lang,
-                ),
-            )
-            self.conn.commit()
-        project.created_at = created_at
-        project.last_opened = now
-        project.source_lang = src_lang
-        with self._lock:
-            self._projects_cache[project.id] = project
-        return project
+            with self.conn:
+                existing = self.conn.execute(
+                    "SELECT created_at, hook_deployed, loader, source_lang FROM projects WHERE id=?",
+                    (project.id,),
+                ).fetchone()
+                created_at = existing["created_at"] if existing else (project.created_at or now)
+                src_lang = project.source_lang or (existing["source_lang"] if existing else "auto") or "auto"
+                # Prevent UNIQUE(game_dir) collision if casing/symlink resolution maps to a new id
+                dup = self.conn.execute(
+                    "SELECT id FROM projects WHERE game_dir=? AND id!=?",
+                    (project.game_dir, project.id),
+                ).fetchone()
+                if dup:
+                    self.conn.execute("DELETE FROM projects WHERE id=?", (dup["id"],))
+                    self._projects_cache.pop(dup["id"], None)
+                self.conn.execute(
+                    """
+                    INSERT INTO projects(
+                        id, name, game_dir, runtime_type, arch, unity_version,
+                        loader, hook_deployed, last_opened, created_at, source_lang
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        name=excluded.name,
+                        game_dir=excluded.game_dir,
+                        runtime_type=excluded.runtime_type,
+                        arch=excluded.arch,
+                        unity_version=excluded.unity_version,
+                        loader=excluded.loader,
+                        hook_deployed=excluded.hook_deployed,
+                        last_opened=excluded.last_opened,
+                        source_lang=excluded.source_lang
+                    """,
+                    (
+                        project.id,
+                        project.name,
+                        project.game_dir,
+                        project.runtime_type,
+                        project.arch,
+                        project.unity_version,
+                        project.loader,
+                        int(project.hook_deployed),
+                        now,
+                        created_at,
+                        src_lang,
+                    ),
+                )
+            project.created_at = created_at
+            project.last_opened = now
+            project.source_lang = src_lang
+            self._projects_cache[project.id] = GameProject(**project.to_dict())
+            return GameProject(**project.to_dict())
 
     def set_source_lang(self, project_id: str, source_lang: str) -> None:
         lang = (source_lang or "auto").strip().lower()
@@ -212,13 +223,13 @@ class GlobalStore:
         with self._lock:
             cached = self._projects_cache.get(project_id)
             if cached is not None:
-                return cached
+                return GameProject(**cached.to_dict())
             row = self.conn.execute(
                 "SELECT * FROM projects WHERE id=?", (project_id,)
             ).fetchone()
             proj = self._row_to_project(row) if row else None
             if proj is not None:
-                self._projects_cache[project_id] = proj
+                self._projects_cache[project_id] = GameProject(**proj.to_dict())
             return proj
 
     def set_hook_deployed(self, project_id: str, deployed: bool, loader: str | None = None) -> None:
@@ -297,12 +308,12 @@ class GlobalStore:
     def list_memory(self, query: str = "", limit: int = 100) -> list[dict[str, Any]]:
         with self._lock:
             if query.strip():
-                like = f"%{query.strip()}%"
+                like = f"%{_escape_like(query.strip())}%"
                 rows = self.conn.execute(
                     """
-                    SELECT src_hash, original, translation, source, updated_at
+                    SELECT src_hash, target_lang, original, translation, source, updated_at
                     FROM global_memory
-                    WHERE original LIKE ? OR translation LIKE ?
+                    WHERE original LIKE ? ESCAPE '\\' OR translation LIKE ? ESCAPE '\\'
                     ORDER BY updated_at DESC LIMIT ?
                     """,
                     (like, like, limit),
@@ -310,7 +321,7 @@ class GlobalStore:
             else:
                 rows = self.conn.execute(
                     """
-                    SELECT src_hash, original, translation, source, updated_at
+                    SELECT src_hash, target_lang, original, translation, source, updated_at
                     FROM global_memory ORDER BY updated_at DESC LIMIT ?
                     """,
                     (limit,),
@@ -322,26 +333,44 @@ class GlobalStore:
             row = self.conn.execute("SELECT COUNT(*) AS c FROM global_memory").fetchone()
         return int(row["c"]) if row else 0
 
-    def update_memory(self, src_hash: str, translation: str) -> dict[str, Any] | None:
+    def update_memory(
+        self, src_hash: str, translation: str, target_lang: str | None = None
+    ) -> dict[str, Any] | None:
         tr = translation.strip()
         if not tr:
             return None
         with self._lock:
-            self.conn.execute(
-                "UPDATE global_memory SET translation=?, source='manual', updated_at=? WHERE src_hash=?",
-                (tr, _now(), src_hash),
-            )
-            self.conn.commit()
-            row = self.conn.execute(
-                "SELECT src_hash, original, translation, source, updated_at FROM global_memory WHERE src_hash=?",
-                (src_hash,),
-            ).fetchone()
+            with self.conn:
+                if target_lang:
+                    self.conn.execute(
+                        "UPDATE global_memory SET translation=?, source='manual', updated_at=? WHERE src_hash=? AND target_lang=?",
+                        (tr, _now(), src_hash, target_lang),
+                    )
+                    row = self.conn.execute(
+                        "SELECT src_hash, target_lang, original, translation, source, updated_at FROM global_memory WHERE src_hash=? AND target_lang=?",
+                        (src_hash, target_lang),
+                    ).fetchone()
+                else:
+                    self.conn.execute(
+                        "UPDATE global_memory SET translation=?, source='manual', updated_at=? WHERE src_hash=?",
+                        (tr, _now(), src_hash),
+                    )
+                    row = self.conn.execute(
+                        "SELECT src_hash, target_lang, original, translation, source, updated_at FROM global_memory WHERE src_hash=?",
+                        (src_hash,),
+                    ).fetchone()
         return dict(row) if row else None
 
-    def delete_memory(self, src_hash: str) -> None:
+    def delete_memory(self, src_hash: str, target_lang: str | None = None) -> None:
         with self._lock:
-            self.conn.execute("DELETE FROM global_memory WHERE src_hash=?", (src_hash,))
-            self.conn.commit()
+            with self.conn:
+                if target_lang:
+                    self.conn.execute(
+                        "DELETE FROM global_memory WHERE src_hash=? AND target_lang=?",
+                        (src_hash, target_lang),
+                    )
+                else:
+                    self.conn.execute("DELETE FROM global_memory WHERE src_hash=?", (src_hash,))
 
     def clear_memory(self) -> int:
         with self._lock:
@@ -384,22 +413,22 @@ class GlobalStore:
         if not t or not tr:
             return None
         with self._lock:
-            existing = self.conn.execute(
-                "SELECT id FROM global_glossary WHERE id=?", (item_id,)
-            ).fetchone()
-            if not existing:
-                return None
-            # If renaming to an already-existing term, merge cleanly by removing the old duplicate
-            dup = self.conn.execute(
-                "SELECT id FROM global_glossary WHERE term=? AND id!=?", (t, item_id)
-            ).fetchone()
-            if dup:
-                self.conn.execute("DELETE FROM global_glossary WHERE id=?", (dup["id"],))
-            self.conn.execute(
-                "UPDATE global_glossary SET term=?, translation=?, category=?, note=? WHERE id=?",
-                (t, tr, category.strip() or "术语", note.strip(), item_id),
-            )
-            self.conn.commit()
+            with self.conn:
+                existing = self.conn.execute(
+                    "SELECT id FROM global_glossary WHERE id=?", (item_id,)
+                ).fetchone()
+                if not existing:
+                    return None
+                # If renaming to an already-existing term, merge cleanly by removing the old duplicate
+                dup = self.conn.execute(
+                    "SELECT id FROM global_glossary WHERE term=? AND id!=?", (t, item_id)
+                ).fetchone()
+                if dup:
+                    self.conn.execute("DELETE FROM global_glossary WHERE id=?", (dup["id"],))
+                self.conn.execute(
+                    "UPDATE global_glossary SET term=?, translation=?, category=?, note=? WHERE id=?",
+                    (t, tr, category.strip() or "术语", note.strip(), item_id),
+                )
             row = self.conn.execute(
                 "SELECT id, term, translation, category, note FROM global_glossary WHERE id=?", (item_id,)
             ).fetchone()
@@ -574,40 +603,40 @@ class ProjectStore:
         skipped = 0
         now = _now()
         with self._lock:
-            for original, translation in pairs:
-                if not original:
-                    continue
-                existing = self.conn.execute(
-                    "SELECT id, translation, status, locked FROM entries WHERE original=?",
-                    (original,),
-                ).fetchone()
-                has_tr = bool(translation and translation != original)
-                if existing is None:
-                    self.conn.execute(
-                        """
-                        INSERT INTO entries(original, translation, status, source, updated_at)
-                        VALUES(?,?,?,?,?)
-                        """,
-                        (
-                            original,
-                            translation if has_tr else "",
-                            STATUS_TRANSLATED if has_tr else STATUS_PENDING,
-                            source,
-                            now,
-                        ),
-                    )
-                    added += 1
-                elif existing["locked"] or existing["status"] == STATUS_EDITED:
-                    skipped += 1
-                elif has_tr and not existing["translation"]:
-                    self.conn.execute(
-                        "UPDATE entries SET translation=?, status=?, updated_at=? WHERE id=?",
-                        (translation, STATUS_TRANSLATED, now, existing["id"]),
-                    )
-                    updated += 1
-                else:
-                    skipped += 1
-            self.conn.commit()
+            with self.conn:
+                for original, translation in pairs:
+                    if not original:
+                        continue
+                    existing = self.conn.execute(
+                        "SELECT id, translation, status, locked FROM entries WHERE original=?",
+                        (original,),
+                    ).fetchone()
+                    has_tr = bool(translation and translation != original)
+                    if existing is None:
+                        self.conn.execute(
+                            """
+                            INSERT INTO entries(original, translation, status, source, updated_at)
+                            VALUES(?,?,?,?,?)
+                            """,
+                            (
+                                original,
+                                translation if has_tr else "",
+                                STATUS_TRANSLATED if has_tr else STATUS_PENDING,
+                                source,
+                                now,
+                            ),
+                        )
+                        added += 1
+                    elif existing["locked"] or existing["status"] == STATUS_EDITED:
+                        skipped += 1
+                    elif has_tr and not existing["translation"]:
+                        self.conn.execute(
+                            "UPDATE entries SET translation=?, status=?, updated_at=? WHERE id=?",
+                            (translation, STATUS_TRANSLATED, now, existing["id"]),
+                        )
+                        updated += 1
+                    else:
+                        skipped += 1
             if added or updated:
                 self._invalidate_stats()
         return {"added": added, "updated": updated, "skipped": skipped}
@@ -683,27 +712,27 @@ class ProjectStore:
         now = _now()
         updated_entries: list[Entry] = []
         with self._lock:
-            sql = "SELECT * FROM entries WHERE translation LIKE ?"
+            sql = "SELECT * FROM entries WHERE translation LIKE ? ESCAPE '\\'"
             if only_unlocked:
                 sql += " AND locked = 0"
-            rows = self.conn.execute(sql, (f"%{find_text}%",)).fetchall()
-            for row in rows:
-                old_tr = str(row["translation"] or "")
-                new_tr = old_tr.replace(find_text, replace_text)
-                if new_tr == old_tr:
-                    continue
-                self.conn.execute(
-                    """
-                    UPDATE entries SET
-                        translation=?, prev_translation=?, status=?, updated_at=?
-                    WHERE id=?
-                    """,
-                    (new_tr, old_tr, STATUS_EDITED, now, row["id"]),
-                )
-                refreshed = self.conn.execute("SELECT * FROM entries WHERE id=?", (row["id"],)).fetchone()
-                if refreshed:
-                    updated_entries.append(self._row_to_entry(refreshed))
-            self.conn.commit()
+            rows = self.conn.execute(sql, (f"%{_escape_like(find_text)}%",)).fetchall()
+            with self.conn:
+                for row in rows:
+                    old_tr = str(row["translation"] or "")
+                    new_tr = old_tr.replace(find_text, replace_text)
+                    if new_tr == old_tr:
+                        continue
+                    self.conn.execute(
+                        """
+                        UPDATE entries SET
+                            translation=?, prev_translation=?, status=?, updated_at=?
+                        WHERE id=?
+                        """,
+                        (new_tr, old_tr, STATUS_EDITED, now, row["id"]),
+                    )
+                    refreshed = self.conn.execute("SELECT * FROM entries WHERE id=?", (row["id"],)).fetchone()
+                    if refreshed:
+                        updated_entries.append(self._row_to_entry(refreshed))
             if updated_entries:
                 self._invalidate_stats()
         return updated_entries
@@ -743,41 +772,41 @@ class ProjectStore:
         act = (action or "").strip().lower()
         changed = 0
         with self._lock:
-            for eid in ids:
-                row = self.conn.execute("SELECT * FROM entries WHERE id=?", (eid,)).fetchone()
-                if not row:
-                    continue
-                if act == "skip":
-                    old_tr = str(row["translation"] or "")
-                    prev_tr = old_tr or str(row["prev_translation"] or "")
-                    self.conn.execute(
-                        "UPDATE entries SET translation='', prev_translation=?, status=?, locked=1, "
-                        "review_level='', review_reason='', quality_note='', updated_at=? WHERE id=?",
-                        (prev_tr, STATUS_SKIPPED, now, eid),
-                    )
-                    changed += 1
-                elif act == "unskip":
-                    if row["status"] != STATUS_SKIPPED:
+            with self.conn:
+                for eid in ids:
+                    row = self.conn.execute("SELECT * FROM entries WHERE id=?", (eid,)).fetchone()
+                    if not row:
                         continue
-                    restored = str(row["prev_translation"] or "").strip()
-                    next_st = STATUS_TRANSLATED if restored else STATUS_PENDING
-                    self.conn.execute(
-                        "UPDATE entries SET translation=?, status=?, locked=0, quality_note='', "
-                        "review_reason='', updated_at=? WHERE id=?",
-                        (restored, next_st, now, eid),
-                    )
-                    changed += 1
-                elif act == "lock":
-                    self.conn.execute(
-                        "UPDATE entries SET locked=1, updated_at=? WHERE id=?", (now, eid)
-                    )
-                    changed += 1
-                elif act == "unlock":
-                    self.conn.execute(
-                        "UPDATE entries SET locked=0, updated_at=? WHERE id=?", (now, eid)
-                    )
-                    changed += 1
-            self.conn.commit()
+                    if act == "skip":
+                        old_tr = str(row["translation"] or "")
+                        prev_tr = old_tr or str(row["prev_translation"] or "")
+                        self.conn.execute(
+                            "UPDATE entries SET translation='', prev_translation=?, status=?, locked=1, "
+                            "review_level='', review_reason='', quality_note='', updated_at=? WHERE id=?",
+                            (prev_tr, STATUS_SKIPPED, now, eid),
+                        )
+                        changed += 1
+                    elif act == "unskip":
+                        if row["status"] != STATUS_SKIPPED:
+                            continue
+                        restored = str(row["prev_translation"] or "").strip()
+                        next_st = STATUS_TRANSLATED if restored else STATUS_PENDING
+                        self.conn.execute(
+                            "UPDATE entries SET translation=?, status=?, locked=0, quality_note='', "
+                            "review_reason='', updated_at=? WHERE id=?",
+                            (restored, next_st, now, eid),
+                        )
+                        changed += 1
+                    elif act == "lock":
+                        self.conn.execute(
+                            "UPDATE entries SET locked=1, updated_at=? WHERE id=?", (now, eid)
+                        )
+                        changed += 1
+                    elif act == "unlock":
+                        self.conn.execute(
+                            "UPDATE entries SET locked=0, updated_at=? WHERE id=?", (now, eid)
+                        )
+                        changed += 1
             if changed:
                 self._invalidate_stats()
         return changed
@@ -839,8 +868,8 @@ class ProjectStore:
             where.append("(LENGTH(original) >= 40 OR original LIKE '%' || CHAR(10) || '%')")
 
         if search.strip():
-            like = f"%{search.strip()}%"
-            where.append("(original LIKE ? OR translation LIKE ?)")
+            like = f"%{_escape_like(search.strip())}%"
+            where.append("(original LIKE ? ESCAPE '\\' OR translation LIKE ? ESCAPE '\\')")
             params.extend([like, like])
         clause = (" WHERE " + " AND ".join(where)) if where else ""
         order = "ORDER BY updated_at DESC, id DESC" if is_live else "ORDER BY id DESC"

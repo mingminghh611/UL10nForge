@@ -178,6 +178,10 @@ def inspect_game_font_profile(
         b"InternalDynamicOS",
         b"m_SourceFontFilePath",
         b"GetOSInstalledFontNames",
+        b"TextElement",
+        b"UIDocument",
+        b"UILabel",
+        b"FairyGUI",
     )
 
     found: set[bytes] = set()
@@ -193,8 +197,10 @@ def inspect_game_font_profile(
             found = _scan_file_markers(meta_path, markers)
             if b"TMP_FontAsset" in found:
                 tmp_assembly = "Unity.TextMeshPro" if (ver and ver >= (2022, 0, 0)) else "Unity.TextMeshPro.dll"
-        has_ngui = False
-        has_fairygui = False
+        # Detect actual UI frameworks compiled into IL2CPP metadata instead of blanket-disabling them
+        has_ui_elements = (b"UIDocument" in found) and (b"TextElement" in found)
+        has_ngui = b"UILabel" in found
+        has_fairygui = b"FairyGUI" in found
     else:
         managed = data_dir / "Managed"
         if managed.is_dir():
@@ -203,10 +209,12 @@ def inspect_game_font_profile(
             if len(all_dll_names) >= 5:
                 has_ngui = any("ngui" in n for n in all_dll_names)
                 has_fairygui = any("fairygui" in n for n in all_dll_names)
-                if not has_ngui and (managed / "Assembly-CSharp.dll").is_file():
-                    ng_hits = _scan_file_markers(managed / "Assembly-CSharp.dll", (b"UILabel", b"FairyGUI"), max_bytes=24 * 1024 * 1024)
-                    has_ngui = b"UILabel" in ng_hits
-                    has_fairygui = has_fairygui or (b"FairyGUI" in ng_hits)
+                for ac_name in ("Assembly-CSharp.dll", "Assembly-CSharp-firstpass.dll"):
+                    ac_p = managed / ac_name
+                    if (not has_ngui or not has_fairygui) and ac_p.is_file():
+                        ng_hits = _scan_file_markers(ac_p, (b"UILabel", b"FairyGUI"), max_bytes=24 * 1024 * 1024)
+                        has_ngui = has_ngui or (b"UILabel" in ng_hits)
+                        has_fairygui = has_fairygui or (b"FairyGUI" in ng_hits)
             tmp_dlls = sorted(
                 (p for p in managed.iterdir() if p.is_file() and p.suffix.lower() == ".dll" and ("textmeshpro" in p.name.lower() or p.name.lower() == "tmp.dll")),
                 key=lambda p: p.name.casefold(),
@@ -219,13 +227,15 @@ def inspect_game_font_profile(
                         tmp_assembly = dll.name
                         break
             else:
-                # Some legacy Unity 5 / 2017 games compiled TMP directly into Assembly-CSharp.dll
-                ac = managed / "Assembly-CSharp.dll"
-                if ac.is_file():
-                    hits = _scan_file_markers(ac, markers)
-                    if b"TMP_FontAsset" in hits and (b"m_glyphInfoList" in hits or b"m_CharacterTable" in hits):
-                        found |= hits
-                        tmp_assembly = "Assembly-CSharp.dll"
+                # Some legacy Unity 5 / 2017 games compiled TMP directly into Assembly-CSharp(-firstpass).dll
+                for ac_name in ("Assembly-CSharp.dll", "Assembly-CSharp-firstpass.dll"):
+                    ac = managed / ac_name
+                    if ac.is_file():
+                        hits = _scan_file_markers(ac, markers)
+                        if b"TMP_FontAsset" in hits and (b"m_glyphInfoList" in hits or b"m_CharacterTable" in hits):
+                            found |= hits
+                            tmp_assembly = ac_name
+                            break
 
     has_tmp = (
         b"TMP_FontAsset" in found

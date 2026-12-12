@@ -31,8 +31,8 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def test_version_is_106():
-    assert VERSION == "1.0.6"
+def test_version_is_current():
+    assert VERSION == "1.0.7"
 
 
 def test_modern_tmp_bundle_preserved_byte_for_byte(tmp_path: Path):
@@ -103,7 +103,7 @@ def test_fontguard_v106_dlls_contain_il2cpp_anti_tofu_fixes():
         "UL10nForge.FontGuard.Melon.dll",
     ):
         raw = (fg_dir / name).read_bytes()
-        assert b"1.0.6" in raw
+        assert VERSION.encode("ascii") in raw
         for sym in (
             b"SafeXUnityGetTextFontPrefix",
             b"PatchLoadedUnityFontFallbacks",

@@ -7,7 +7,16 @@ import json
 from datetime import datetime
 
 from ul10n.core.models import Entry, GameProject, STATUS_EDITED, STATUS_TRANSLATED
-from ul10n.core.xuat_codec import encode_xuat_entry
+from ul10n.core.xuat_codec import encode_xuat_entry, encode_xuat_value
+
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _safe_csv_cell(val: str) -> str:
+    s = val or ""
+    if s and s[0] in _CSV_FORMULA_PREFIXES:
+        return "'" + s
+    return s
 
 _STATUS_ZH = {
     "pending": "待翻译",
@@ -80,8 +89,8 @@ def export_entries_as_format(
             if encoded:
                 lines.append(encoded)
             elif e.original:
-                orig = e.original.replace("\n", "\\n")
-                tr = (e.translation or "").replace("\n", "\\n")
+                orig = encode_xuat_value(e.original)
+                tr = encode_xuat_value(e.translation or "")
                 lines.append(f"{orig}={tr}")
         return ("\n".join(lines) + "\n").encode("utf-8"), "text/plain; charset=utf-8", "txt"
 
@@ -115,8 +124,8 @@ def export_entries_as_format(
         writer.writerow(["原文", "译文", "状态", "来源", "已锁定"])
         for e in selected:
             writer.writerow([
-                e.original,
-                e.translation,
+                _safe_csv_cell(e.original),
+                _safe_csv_cell(e.translation),
                 _STATUS_ZH.get(e.status, e.status),
                 "实时翻译" if e.source == "xuat_live" else "静态/词典",
                 "是" if e.locked else "否",

@@ -160,6 +160,7 @@ def _build_xuat_config(
     source_lang: str = "auto",
     offline_only: bool = False,
     is_il2cpp: bool = False,
+    enable_ui_elements: bool | None = None,
     enable_ngui: bool | None = None,
     enable_fairygui: bool | None = None,
     enable_textmesh: bool = False,
@@ -210,10 +211,10 @@ def _build_xuat_config(
     #   or checking `maxVisibleCharacters == totalChars`!
     # - IgnoreVirtualTextSetterCallingRules=False on Mono (avoids conflicting with TextGetterCompatibilityMode),
     #   True on IL2CPP.
-    extra_fw = "False" if is_il2cpp else "True"
+    extra_fw = "True" if (enable_ui_elements if enable_ui_elements is not None else (not is_il2cpp)) else "False"
     tm_fw = "True" if (enable_textmesh and not is_il2cpp) else "False"
-    ngui_fw = "False" if is_il2cpp else ("True" if (enable_ngui is None or enable_ngui) else "False")
-    fairy_fw = "False" if is_il2cpp else ("True" if (enable_fairygui is None or enable_fairygui) else "False")
+    ngui_fw = "True" if (enable_ngui if enable_ngui is not None else (not is_il2cpp)) else "False"
+    fairy_fw = "True" if (enable_fairygui if enable_fairygui is not None else (not is_il2cpp)) else "False"
     text_getter_compat = "False" if is_il2cpp else "True"
     ignore_virtual_setter = "True" if is_il2cpp else "False"
     return (
@@ -586,6 +587,11 @@ def deploy_hook(
 
     # Detect if player already had third-party mods installed (ignore our own XUnity/UL10nForge files on redeploy)
     if chosen_loader == "bepinex":
+        if (game_dir / "MelonLoader").is_dir() and (game_dir / "version.dll").is_file():
+            raise RuntimeError(
+                "检测到游戏目录已安装 MelonLoader（version.dll），同时安装 BepInEx 会导致双注入启动崩溃。"
+                "请先卸载 MelonLoader，或在工作台选择 MelonLoader 接入。"
+            )
         plugins_dir = game_dir / "BepInEx" / "plugins"
         other_plugins = [
             p for p in (plugins_dir.iterdir() if plugins_dir.is_dir() else [])
@@ -593,6 +599,11 @@ def deploy_hook(
         ]
         preexisting_loader = (game_dir / "BepInEx" / "core").is_dir() and bool(other_plugins)
     else:
+        if (game_dir / "BepInEx" / "core").is_dir() and (game_dir / "winhttp.dll").is_file():
+            raise RuntimeError(
+                "检测到游戏目录已安装 BepInEx（winhttp.dll），同时安装 MelonLoader 会导致双注入启动崩溃。"
+                "请先卸载 BepInEx，或在工作台改用 BepInEx 接入。"
+            )
         mods_dir = game_dir / "Mods"
         other_mods = [
             p for p in (mods_dir.iterdir() if mods_dir.is_dir() else [])
@@ -674,6 +685,7 @@ def deploy_hook(
         target_lang=target_lang,
         source_lang=source_lang,
         is_il2cpp=(runtime_type == "il2cpp"),
+        enable_ui_elements=font_profile.has_ui_elements,
         enable_ngui=font_profile.has_ngui,
         enable_fairygui=font_profile.has_fairygui,
         live_concurrency=live_concurrency,
@@ -784,6 +796,7 @@ def refresh_hook_config(
         target_lang=target_lang,
         source_lang=source_lang,
         is_il2cpp=(runtime_type == "il2cpp"),
+        enable_ui_elements=font_profile.has_ui_elements,
         enable_ngui=font_profile.has_ngui,
         enable_fairygui=font_profile.has_fairygui,
         live_concurrency=live_concurrency,
@@ -876,6 +889,7 @@ def uninstall_hook(game_dir: str | Path, manifest: dict[str, Any] | None) -> int
             for cache_sub in (
                 root / "BepInEx" / "cache",
                 root / "BepInEx" / "LogOutput.log",
+                root / "BepInEx" / "LogOutput.prev.log",
                 root / "BepInEx" / "config" / "BepInEx.cfg",
                 root / "BepInEx" / "Translation",
             ):
@@ -887,6 +901,26 @@ def uninstall_hook(game_dir: str | Path, manifest: dict[str, Any] | None) -> int
                         pass
                 elif cache_sub.is_dir():
                     shutil.rmtree(cache_sub, ignore_errors=True)
+        ml_mods = root / "Mods"
+        other_ml_mods = [
+            p for p in (ml_mods.rglob("*.dll") if ml_mods.is_dir() else [])
+            if "xunity" not in str(p).casefold() and "ul10nforge" not in str(p).casefold()
+        ]
+        if not other_ml_mods:
+            for ml_sub in (
+                root / "MelonLoader" / "Latest.log",
+                root / "MelonLoader" / "Latest.prev.log",
+                root / "MelonLoader" / "Il2CppAssemblies",
+                root / "AutoTranslator" / "Translation",
+            ):
+                if ml_sub.is_file():
+                    try:
+                        ml_sub.unlink()
+                        removed += 1
+                    except OSError:
+                        pass
+                elif ml_sub.is_dir():
+                    shutil.rmtree(ml_sub, ignore_errors=True)
 
     for d in sorted(touched_dirs, key=lambda p: len(p.parts), reverse=True):
         _prune_empty_parents(d, root)
@@ -921,7 +955,8 @@ def build_standalone_patch_zip(
     loader_zip, xuat_zip = _select_kit_zips(kits_dir, runtime_type, arch, chosen_loader)
     profile = inspect_game_font_profile(game_info.game_dir, runtime_type, game_info.unity_version)
     bundle_src, font_opt = resolve_bundle_file(app_root, game_info.unity_version, font_id)
-    override_ugui_font = resolve_available_ugui_font(font_opt.ugui_font)
+    # Distributable standalone patches must use a universal Windows CJK font instead of the builder's local registry font
+    override_ugui_font = font_opt.ugui_font if font_opt.ugui_font in ("Microsoft YaHei", "SimHei", "SimSun", "KaiTi") else "Microsoft YaHei"
     bundle_name = bundle_src.name if bundle_src is not None else ""
     ttf_src = font_opt.preview_ttf_path
 
@@ -1019,6 +1054,7 @@ def build_standalone_patch_zip(
             source_lang=source_lang,
             offline_only=True,
             is_il2cpp=(runtime_type == "il2cpp"),
+            enable_ui_elements=profile.has_ui_elements,
             enable_ngui=profile.has_ngui,
             enable_fairygui=profile.has_fairygui,
         )
@@ -1100,6 +1136,10 @@ def ensure_ascii_launch_dir(
     else:
         roots = [Path(r) for r in junction_roots]
 
+    import base64
+
+    ps_script = "New-Item -ItemType Junction -Path $env:UL10N_JUNC_PATH -Target $env:UL10N_JUNC_TARGET -Force | Out-Null"
+    ps_encoded = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     for base in roots:
         if not str(base).isascii():
@@ -1107,24 +1147,26 @@ def ensure_ascii_launch_dir(
         junc = base / safe_id
         try:
             base.mkdir(parents=True, exist_ok=True)
-            if junc.exists() or junc.is_symlink():
+            if os.path.lexists(junc):
                 try:
-                    if junc.resolve() == real_dir:
+                    if junc.resolve() == real_dir and junc.is_dir():
                         return junc, True, f"已通过纯英文通道启动（{junc}）"
                 except OSError:
                     pass
-                # Safe junction-only removal (`rmdir` removes ONLY the reparse point, NEVER target files)
-                subprocess.run(
-                    ["cmd", "/c", "rmdir", str(junc)],
-                    capture_output=True,
-                    creationflags=flags,
-                    timeout=5.0,
-                )
+                # os.rmdir on Windows calls RemoveDirectoryW — safely removes junction reparse point ONLY
+                try:
+                    os.rmdir(junc)
+                except OSError:
+                    pass
+            env = dict(os.environ)
+            env["UL10N_JUNC_PATH"] = str(junc)
+            env["UL10N_JUNC_TARGET"] = str(real_dir)
             res = subprocess.run(
-                ["cmd", "/c", "mklink", "/J", str(junc), str(real_dir)],
+                ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", ps_encoded],
                 capture_output=True,
                 creationflags=flags,
-                timeout=5.0,
+                env=env,
+                timeout=8.0,
             )
             if res.returncode == 0 and junc.is_dir() and str(junc).isascii():
                 return junc, True, f"已自动创建纯英文启动通道（{junc}）以规避 Mono 路径钩子崩溃"

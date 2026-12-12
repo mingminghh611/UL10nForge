@@ -605,8 +605,8 @@ class TranslationPipeline:
                 context=ctx,
             )
             batch_max_tokens = min(
-                max(int(self.max_tokens), 1024),
-                max(320, sum(len(s) for s in masked_originals) * 3 + 96 * len(masked_originals)),
+                max(int(self.max_tokens), 2048),
+                max(512, sum(len(s) for s in masked_originals) * 3 + 128 * len(masked_originals)),
             )
             parsed: dict | None = None
             try:

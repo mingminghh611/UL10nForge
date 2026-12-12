@@ -1,6 +1,7 @@
 """Unified OpenAI-compatible LLM client for local llama-server and cloud APIs."""
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -15,8 +16,13 @@ from urllib.parse import urlparse
 import httpx
 
 _RETRY_CODES = frozenset({408, 429, 500, 502, 503, 504})
-_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
-_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_THINK_BLOCK_RE = re.compile(
+    r"<(?:think|thought|thinking|reasoning)>.*?</(?:think|thought|thinking|reasoning)>|\[THINK\].*?\[/THINK\]",
+    re.DOTALL | re.IGNORECASE,
+)
+_THINK_OPEN_RE = re.compile(r"<(?:think|thought|thinking|reasoning)>|\[THINK\]", re.IGNORECASE)
+_THINK_CLOSE_RE = re.compile(r"</(?:think|thought|thinking|reasoning)>|\[/THINK\]", re.IGNORECASE)
 _VERSIONED_API_SUFFIX_RE = re.compile(r"/(?:v\d+(?:beta|alpha)?(?:/openai)?|openai)$", re.IGNORECASE)
 _INVISIBLE_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\u200b-\u200f\ufeff]")
 _SOCKS_SCHEMES = ("socks://", "socks4://", "socks4a://", "socks5://", "socks5h://")
@@ -26,9 +32,14 @@ _KIMI_FIXED_TEMP_MODEL_RE = re.compile(
     re.IGNORECASE,
 )
 _KIMI_THINKING_TOGGLE_MODEL_RE = re.compile(
-    r"(?:^|[/:\-_])kimi-k(?:2\.[5-9]|3(?:\.\d+)?)",
+    r"(?:^|[/:\-_])(?:kimi-k(?:2\.[5-9]|3(?:\.\d+)?)|glm-4\.[5-9]|doubao-seed)",
     re.IGNORECASE,
 )
+_OPENAI_REASONING_MODEL_RE = re.compile(
+    r"(?:^|[/:\-_])(?:o1|o3|o4-mini|gpt-5)(?:$|[\-_.\d])",
+    re.IGNORECASE,
+)
+_GEMINI_THINKING_MODEL_RE = re.compile(r"(?:^|[/:\-_])gemini-(?:2\.5|3)", re.IGNORECASE)
 
 CLOUD_PROVIDER_PRESETS: tuple[dict[str, str], ...] = (
     {
@@ -350,8 +361,21 @@ def normalize_chat_url(base_url: str) -> str:
 
 
 def _is_loopback(url: str) -> bool:
-    low = (url or "").lower()
-    return any(f"://{h}" in low for h in _LOOPBACK_HOSTS)
+    """Strictly check via urlparse + ipaddress (prevents `127.0.0.1.evil.com` spoof and supports `[::1]`/LAN Ollama)."""
+    try:
+        parsed = urlparse(url or "")
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").casefold()
+    if not host:
+        return False
+    if host in _LOOPBACK_HOSTS:
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_loopback or (ip.is_private and parsed.scheme.lower() == "http")
+    except ValueError:
+        return False
 
 
 def is_hy_mt_model(model_name: str) -> bool:
@@ -360,24 +384,27 @@ def is_hy_mt_model(model_name: str) -> bool:
 
 
 def is_kimi_fixed_temp_model(model_name: str) -> bool:
-    """Return True for Kimi K2.5/K2.6/K3/thinking models whose temperature is fixed by Moonshot API."""
-    return bool(_KIMI_FIXED_TEMP_MODEL_RE.search((model_name or "").strip()))
+    """Return True for Kimi K2.5/K2.6/K3/thinking or OpenAI o1/o3/o4/gpt-5 models with fixed temperature."""
+    m = (model_name or "").strip()
+    return bool(_KIMI_FIXED_TEMP_MODEL_RE.search(m) or _OPENAI_REASONING_MODEL_RE.search(m))
 
 
 def is_kimi_thinking_toggle_model(model_name: str) -> bool:
-    """Return True for Kimi models that support `thinking: {'type': 'disabled'}` for fast translation."""
+    """Return True for models supporting `thinking: {'type': 'disabled'}` (Kimi K2.5+/K3, GLM-4.5+, Doubao-Seed)."""
     return bool(_KIMI_THINKING_TOGGLE_MODEL_RE.search((model_name or "").strip()))
 
 
 def strip_thinking_blocks(text: str) -> str:
-    """Remove <think>...</think> blocks emitted by reasoning models before JSON extraction."""
+    """Remove all reasoning/think tag blocks (including unmatched leading `...</think>` and unclosed `<think>`)."""
     s = _THINK_BLOCK_RE.sub("", text or "")
-    # Also handle truncated unclosed <think> block when a reasoning model hits max_tokens
-    if "<think>" in s.lower() and "</think>" not in s.lower():
-        idx = s.lower().find("<think>")
-        prefix = s[:idx].strip()
-        if prefix:
-            return prefix
+    # Unmatched closing tag (llama.cpp / DeepSeek prompt template prefilled `<think>` in assistant prefix)
+    m_close = _THINK_CLOSE_RE.search(s)
+    if m_close and not _THINK_OPEN_RE.search(s[: m_close.start()]):
+        s = s[m_close.end() :]
+    # Unclosed opening tag when model hits max_tokens mid-thought (return prefix or empty string)
+    m_open = _THINK_OPEN_RE.search(s)
+    if m_open:
+        return s[: m_open.start()].strip()
     return s.strip()
 
 
@@ -491,9 +518,14 @@ class LLMClient:
         self._compat_lock = threading.Lock()
         self._omit_temperature = is_kimi_fixed_temp_model(self.model)
         self._fixed_temperature: float | None = None
-        self._use_max_completion_tokens = False
+        self._use_max_completion_tokens = bool(_OPENAI_REASONING_MODEL_RE.search(self.model))
         self._auto_disable_thinking = is_kimi_thinking_toggle_model(self.model)
+        self._auto_reasoning_effort: str | None = (
+            "none" if _GEMINI_THINKING_MODEL_RE.search(self.model) else None
+        )
         self._disable_thinking_unsupported = False
+        self._reasoning_effort_unsupported = False
+        self._retired_clients: list[httpx.Client] = []
         self.max_concurrency = max(0, int(max_concurrency or 0))
         self._semaphore = threading.BoundedSemaphore(self.max_concurrency) if self.max_concurrency > 0 else None
         self.total_prompt_tokens = 0
@@ -516,7 +548,7 @@ class LLMClient:
             return self.total_prompt_tokens + self.total_completion_tokens
 
     def _rebuild_client(self, *, force_direct: bool | None = None) -> httpx.Client:
-        """Replace underlying httpx.Client (for proxy->direct fallback or stale keep-alive recovery)."""
+        """Replace underlying httpx.Client without closing `old` mid-flight while sibling workers use it."""
         with self._client_lock:
             if force_direct is not None:
                 self._force_direct = force_direct
@@ -529,19 +561,28 @@ class LLMClient:
             )
             self._client = new_cli
             self._using_proxy = using_proxy
-        try:
-            old.close()
-        except Exception:
-            pass
+            if old is not None:
+                self._retired_clients.append(old)
+                if len(self._retired_clients) > 4:
+                    oldest = self._retired_clients.pop(0)
+                    try:
+                        oldest.close()
+                    except Exception:
+                        pass
         return new_cli
 
     def close(self) -> None:
         with self._client_lock:
             cli = self._client
-        try:
-            cli.close()
-        except Exception:
-            pass
+            retired = list(self._retired_clients)
+            self._retired_clients.clear()
+        for c in [cli, *retired]:
+            if c is None:
+                continue
+            try:
+                c.close()
+            except Exception:
+                pass
 
     def _post_with_400_compat(
         self,
@@ -580,6 +621,13 @@ class LLMClient:
                 cur_payload.pop("thinking", None)
                 with self._compat_lock:
                     self._disable_thinking_unsupported = True
+                mutated = True
+            elif "reasoning_effort" in cur_payload and any(
+                kw in body_low for kw in ("reasoning_effort", "reasoning", "unknown", "extra", "unrecognized", "invalid", "unsupported")
+            ):
+                cur_payload.pop("reasoning_effort", None)
+                with self._compat_lock:
+                    self._reasoning_effort_unsupported = True
                 mutated = True
             elif "temperature" in body_low:
                 m_allowed = _FIXED_TEMP_ERR_RE.search(raw_body)
@@ -657,6 +705,7 @@ class LLMClient:
             fixed_temp = self._fixed_temperature
             use_mct = self._use_max_completion_tokens
             auto_no_think = self._auto_disable_thinking and not self._disable_thinking_unsupported
+            auto_effort = self._auto_reasoning_effort if not self._reasoning_effort_unsupported else None
 
         payload: dict[str, Any] = {
             "model": self.model,
@@ -669,6 +718,8 @@ class LLMClient:
         payload["max_completion_tokens" if use_mct else "max_tokens"] = max_tokens
         if auto_no_think:
             payload["thinking"] = {"type": "disabled"}
+        if auto_effort:
+            payload["reasoning_effort"] = auto_effort
         if extra:
             payload.update(extra)
 
@@ -718,12 +769,12 @@ class LLMClient:
                 content = _extract_message_content(msg)
                 finish_reason = str(choice.get("finish_reason") or "").lower()
 
-                # Thinking/reasoning models (Gemini 2.5, Qwen3, DeepSeek-R1, GLM-4.5, etc.)
+                # Thinking/reasoning models (cloud AND local Ollama/LM Studio qwen3/deepseek-r1/qwq)
                 # can exhaust small max_tokens on internal reasoning and emit empty content.
+                has_reasoning = bool(msg.get("reasoning_content") or msg.get("reasoning"))
                 if (
-                    self.is_cloud
-                    and not content.strip()
-                    and finish_reason == "length"
+                    not content.strip()
+                    and (finish_reason == "length" or has_reasoning)
                     and not expanded_thinking
                 ):
                     expanded_thinking = True

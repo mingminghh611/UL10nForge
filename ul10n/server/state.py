@@ -1,13 +1,25 @@
 """Application service container tying together stores, runtime manager, hot caches, and task runner."""
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 from datetime import datetime
 import json
+import logging
+import re
 import threading
 import time
 from pathlib import Path
 from typing import Any
+
+_LOG = logging.getLogger(__name__)
+_SAFE_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _validate_project_id(project_id: str) -> str:
+    pid = (project_id or "").strip()
+    if not pid or not _SAFE_PROJECT_ID_RE.fullmatch(pid):
+        raise ValueError(f"非法的项目标识：{project_id!r}")
+    return pid
 
 from ul10n.core.db import GlobalStore, ProjectStore, project_id_for_dir
 from ul10n.core.font_compat import inspect_game_font_profile
@@ -285,16 +297,26 @@ class AppServices:
     def get_cached_entry(self, project_id: str, original: str) -> Entry | None:
         with self._live_cache_lock:
             bucket = self._live_entry_cache.get(project_id)
-            return bucket.get(original) if bucket is not None else None
+            if bucket is None:
+                return None
+            entry = bucket.get(original)
+            if entry is not None and isinstance(bucket, OrderedDict):
+                bucket.move_to_end(original)
+            return entry
 
     def put_cached_entry(self, project_id: str, entry: Entry) -> None:
         if not entry or not entry.original:
             return
         with self._live_cache_lock:
-            bucket = self._live_entry_cache.setdefault(project_id, {})
-            if len(bucket) >= _LIVE_ENTRY_CACHE_MAX and entry.original not in bucket:
-                bucket.clear()
+            bucket = self._live_entry_cache.get(project_id)
+            if bucket is None:
+                bucket = OrderedDict()
+                self._live_entry_cache[project_id] = bucket
             bucket[entry.original] = entry
+            if isinstance(bucket, OrderedDict):
+                bucket.move_to_end(entry.original)
+                while len(bucket) > _LIVE_ENTRY_CACHE_MAX:
+                    bucket.popitem(last=False)
 
     def invalidate_entry_cache(self, project_id: str | None = None) -> None:
         with self._live_cache_lock:
@@ -342,13 +364,22 @@ class AppServices:
     def runtime_status(self) -> dict[str, Any]:
         return self.runtime.status_snapshot(self.settings())
 
+    def _project_db_path(self, project_id: str, suffix: str = "") -> Path:
+        pid = _validate_project_id(project_id)
+        projects_root = (self.data_dir / "projects").resolve()
+        db_path = (projects_root / f"{pid}.db{suffix}").resolve()
+        if not db_path.is_relative_to(projects_root):
+            raise ValueError(f"非法的项目数据库路径：{project_id!r}")
+        return db_path
+
     def project_store(self, project_id: str) -> ProjectStore:
+        pid = _validate_project_id(project_id)
         with self._store_lock:
-            store = self._project_stores.get(project_id)
+            store = self._project_stores.get(pid)
             if store is None:
-                db_path = self.data_dir / "projects" / f"{project_id}.db"
+                db_path = self._project_db_path(pid)
                 store = ProjectStore(db_path)
-                self._project_stores[project_id] = store
+                self._project_stores[pid] = store
             return store
 
     def resolve_effective_source_lang(self, project: GameProject) -> str:
@@ -383,26 +414,29 @@ class AppServices:
 
     def remove_project(self, project_id: str) -> None:
         """Remove a project cleanly, closing its SQLite handle and deleting its project DB."""
-        self.invalidate_translation_cache(project_id)
-        self.invalidate_entry_cache(project_id)
+        pid = _validate_project_id(project_id)
+        if self.tasks.running_project_id() == pid:
+            raise RuntimeError("该项目当前有后台任务正在运行，请先暂停任务后再移除。")
+        self.invalidate_translation_cache(pid)
+        self.invalidate_entry_cache(pid)
         with self._store_lock:
-            st = self._project_stores.pop(project_id, None)
+            st = self._project_stores.pop(pid, None)
             if st is not None:
                 try:
                     st.close()
                 except Exception:
                     pass
-        self.global_store.delete_project(project_id)
-        if self.active_project_id == project_id:
+        self.global_store.delete_project(pid)
+        if self.active_project_id == pid:
             rest = self.global_store.list_projects()
             self.active_project_id = rest[0].id if rest else None
         for suffix in ("", "-wal", "-shm"):
-            fp = self.data_dir / "projects" / f"{project_id}.db{suffix}"
+            fp = self._project_db_path(pid, suffix)
             if fp.is_file():
                 try:
                     fp.unlink()
-                except OSError:
-                    pass
+                except OSError as exc:
+                    _LOG.warning("Failed to remove project DB file %s: %s", fp, exc)
 
     def clear_project_records(
         self,
@@ -681,7 +715,7 @@ class AppServices:
                 self.global_store.put_memory(
                     entry.original, entry.translation.strip(), cfg.target_lang, source="manual"
                 )
-            self._sync_xuat_if_enabled(project)
+        self._sync_xuat_if_enabled(project)
         self._publish_entry_update(project_id, entry, from_cache=True)
         return entry
 
@@ -701,7 +735,7 @@ class AppServices:
                 self.global_store.put_memory(
                     entry.original, entry.translation.strip(), cfg.target_lang, source="manual"
                 )
-            self._sync_xuat_if_enabled(project)
+        self._sync_xuat_if_enabled(project)
         self._publish_entry_update(project_id, entry, from_cache=True)
         return entry
 
@@ -857,7 +891,8 @@ class AppServices:
 
         existing_terms = {g.term.strip().casefold() for g in store.list_glossary()}
         glossary_added = 0
-        for g in payload.get("glossary") or []:
+        raw_glossary = payload.get("glossary")
+        for g in (raw_glossary if isinstance(raw_glossary, list) else []):
             if not isinstance(g, dict):
                 continue
             t = str(g.get("term") or "").strip()
@@ -874,7 +909,8 @@ class AppServices:
             glossary_added += 1
 
         pairs: list[tuple[str, str]] = []
-        for item in payload.get("entries") or []:
+        raw_entries = payload.get("entries")
+        for item in (raw_entries if isinstance(raw_entries, list) else []):
             if not isinstance(item, dict):
                 continue
             orig = str(item.get("original") or "")
@@ -921,8 +957,10 @@ class AppServices:
         if project.hook_deployed and project.loader and target_loader != project.loader.lower():
             try:
                 self.uninstall_project_hook(project_id)
-            except Exception:
-                pass
+            except Exception as exc:
+                raise RuntimeError(
+                    f"切换加载器（{project.loader} -> {target_loader}）前卸载旧插件失败，请先关闭游戏后重试：{exc}"
+                ) from exc
         info = detect_game(project.game_dir)
         cfg = self.settings()
         eff_src_lang = self.resolve_effective_source_lang(project)
@@ -1029,9 +1067,13 @@ class AppServices:
             except Exception:
                 pass
         self.tasks.cancel()
+        self.tasks.wait_idle(timeout=5.0)
         self.runtime.stop_all()
         with self._store_lock:
             for st in self._project_stores.values():
-                st.close()
+                try:
+                    st.close()
+                except Exception:
+                    pass
             self._project_stores.clear()
         self.global_store.close()

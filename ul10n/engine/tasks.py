@@ -94,7 +94,10 @@ class EventBus:
                         q.put_nowait(payload)
                     except asyncio.QueueFull:
                         pass
-            loop.call_soon_threadsafe(_push)
+            try:
+                loop.call_soon_threadsafe(_push)
+            except RuntimeError:
+                pass
 
 
 class TaskManager:
@@ -115,14 +118,32 @@ class TaskManager:
         with self._lock:
             return self._current is not None and self._current.status == "running"
 
+    def running_project_id(self) -> str | None:
+        with self._lock:
+            if self._current is not None and self._current.status == "running":
+                return self._current.project_id
+            return None
+
+    def wait_idle(self, timeout: float = 5.0) -> bool:
+        with self._lock:
+            t = self._thread
+        if t is not None and t.is_alive():
+            t.join(timeout=timeout)
+            return not t.is_alive()
+        return True
+
     def cancel(self) -> bool:
+        snap: dict[str, Any] | None = None
         with self._lock:
             if not self._current or self._current.status != "running":
                 return False
             self._cancel.set()
+            self._current.seq += 1
             self._current.message = "正在停止..."
-            self.bus.publish("task_progress", self._current.to_dict())
-            return True
+            snap = self._current.to_dict()
+        if snap is not None:
+            self.bus.publish("task_progress", snap)
+        return True
 
     def start(
         self,
@@ -135,12 +156,14 @@ class TaskManager:
         with self._lock:
             if self._current and self._current.status == "running":
                 raise RuntimeError("当前已有后台任务正在运行，请先等待完成或暂停。")
-            self._cancel = threading.Event()
+            cancel_evt = threading.Event()
+            self._cancel = cancel_evt
             task = TaskProgress(
                 task_id=uuid.uuid4().hex[:10],
                 kind=kind,
                 project_id=project_id,
                 status="running",
+                seq=1,
                 message=initial_message,
                 started_at=time.monotonic(),
             )
@@ -157,9 +180,9 @@ class TaskManager:
         def runner() -> None:
             emit()
             try:
-                worker(task, self._cancel, emit)
+                worker(task, cancel_evt, emit)
                 with self._lock:
-                    if self._cancel.is_set():
+                    if cancel_evt.is_set():
                         task.status = "cancelled"
                         if not task.message or task.message == "正在停止...":
                             task.message = "已暂停"
@@ -175,7 +198,7 @@ class TaskManager:
                     snap = task.to_dict()
                 self.bus.publish("task_done", snap)
 
-        self._thread = threading.Thread(target=runner, daemon=True)
-        self._thread.start()
         with self._lock:
+            self._thread = threading.Thread(target=runner, daemon=True)
+            self._thread.start()
             return task.to_dict()

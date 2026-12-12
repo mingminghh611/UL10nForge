@@ -7,15 +7,20 @@ using Il2CppInterop.Runtime;
 
 namespace UL10nForge.FontGuard
 {
-    [BepInPlugin("com.ul10nforge.fontguard", "UL10nForge FontGuard", "1.0.6")]
+    [BepInPlugin("com.ul10nforge.fontguard", "UL10nForge FontGuard", "1.0.7")]
     [BepInDependency("gravydevsupreme.xunity.autotranslator", BepInDependency.DependencyFlags.SoftDependency)]
     public sealed class FontGuardIl2CppPlugin : BasePlugin
     {
         private static readonly double[] StartupDelaysSec = new double[] { 0.8, 2.5, 6.0, 12.0 };
         private static int _tickStep;
+        private static bool _inTick;
         private static DateTime _nextTickUtc = DateTime.MinValue;
         private static MethodInfo _detachTickMi;
+        private static Action _attachedTickManaged;
         private static object _attachedTickDel;
+        // Root sceneLoaded delegates statically so .NET 6 GC never collects the native-to-managed trampoline!
+        private static Delegate _sceneLoadedManaged;
+        private static object _sceneLoadedIl2Cpp;
 
         public override void Load()
         {
@@ -53,12 +58,13 @@ namespace UL10nForge.FontGuard
             _tickStep = 0;
             _nextTickUtc = DateTime.UtcNow.AddSeconds(StartupDelaysSec[0]);
 
-            // Try Canvas.willRenderCanvases first (fires on Scene 0 title screen UI!), then Application.onBeforeRender
-            if (TryAttachZeroArgEvent("UnityEngine.Canvas", "add_willRenderCanvases", "remove_willRenderCanvases"))
+            // Prefer Application.onBeforeRender first: runs outside CanvasUpdateRegistry.PerformUpdate()
+            // (prevents graphic-rebuild errors when mutating TMP/UGUI) AND fires on UI Toolkit / 3D / IMGUI games!
+            if (TryAttachZeroArgEvent("UnityEngine.Application", "add_onBeforeRender", "remove_onBeforeRender"))
             {
                 return true;
             }
-            if (TryAttachZeroArgEvent("UnityEngine.Application", "add_onBeforeRender", "remove_onBeforeRender"))
+            if (TryAttachZeroArgEvent("UnityEngine.Canvas", "add_willRenderCanvases", "remove_willRenderCanvases"))
             {
                 return true;
             }
@@ -85,6 +91,7 @@ namespace UL10nForge.FontGuard
                 if (il2Del == null) return false;
 
                 addMi.Invoke(null, new object[] { il2Del });
+                _attachedTickManaged = managed;
                 _attachedTickDel = il2Del;
                 _detachTickMi = hostType.GetMethod(removeMethod, BindingFlags.Public | BindingFlags.Static);
                 return true;
@@ -97,14 +104,18 @@ namespace UL10nForge.FontGuard
 
         private static void OnStartupTick()
         {
-            if (DateTime.UtcNow < _nextTickUtc) return;
-
+            if (_inTick || DateTime.UtcNow < _nextTickUtc) return;
+            _inTick = true;
             try
             {
                 FontGuardCore.RunGuardPass(!FontGuardCore.IsTmpHealthy);
             }
             catch
             {
+            }
+            finally
+            {
+                _inTick = false;
             }
 
             _tickStep++;
@@ -123,6 +134,7 @@ namespace UL10nForge.FontGuard
                 }
                 _detachTickMi = null;
                 _attachedTickDel = null;
+                _attachedTickManaged = null;
                 _nextTickUtc = DateTime.MaxValue;
                 return;
             }
@@ -153,6 +165,8 @@ namespace UL10nForge.FontGuard
                     .GetMethod("ConvertDelegate", BindingFlags.Public | BindingFlags.Static)
                     .MakeGenericMethod(unityActionType);
                 object il2cppDel = convertMi.Invoke(null, new object[] { managedDel });
+                _sceneLoadedManaged = managedDel;
+                _sceneLoadedIl2Cpp = il2cppDel;
                 addMi.Invoke(null, new object[] { il2cppDel });
             }
             catch (Exception ex)

@@ -147,7 +147,9 @@ def _apply_auto_fix(
     new_translation: str,
     note: str,
 ) -> Entry:
-    """Persist an auto-fixed translation to project DB and cross-game memory."""
+    """Persist an auto-fixed translation to project DB and safely store in cross-game memory."""
+    from ul10n.core.quality import is_safe_for_global_memory
+
     updated = pipeline.project_store.update_entry_by_id(
         entry.id,  # type: ignore[arg-type]
         translation=new_translation,
@@ -156,9 +158,13 @@ def _apply_auto_fix(
         review_level="FIXED",
         review_reason=note[:160],
     )
-    pipeline.global_store.put_memory(
-        entry.original, new_translation, pipeline.target_lang, source="ai"
-    )
+    if is_safe_for_global_memory(entry.original):
+        proj_terms = {g.term.strip().casefold() for g in pipeline.project_store.list_glossary()}
+        orig_low = entry.original.casefold()
+        if not any(t and t in orig_low for t in proj_terms):
+            pipeline.global_store.put_memory(
+                entry.original, new_translation, pipeline.target_lang, source="ai"
+            )
     return updated or entry
 
 
@@ -180,6 +186,7 @@ def review_and_refine_entry(
     """
     current = entry
     original_translation = (entry.translation or "").strip()
+    excl = pipeline._resolve_exclusion_matcher(None)
     verdict = review_single_entry(reason_client, current, context)
 
     # Already accurate & natural
@@ -214,7 +221,9 @@ def review_and_refine_entry(
         )
         candidate = (outcome.translation or "").strip()
         changed = bool(candidate and candidate != original_translation)
-        quality_ok = outcome.ok and check_translation_quality(current.original, candidate).passed
+        quality_ok = outcome.ok and check_translation_quality(
+            current.original, candidate, exclusion_matcher=excl
+        ).passed
 
         if changed and quality_ok:
             if verdict.level == "MINOR":
@@ -250,7 +259,9 @@ def review_and_refine_entry(
     if (
         best_suggestion
         and best_suggestion != original_translation
-        and check_translation_quality(current.original, best_suggestion).passed
+        and check_translation_quality(
+            current.original, best_suggestion, exclusion_matcher=excl
+        ).passed
     ):
         fix_note = f"AI 审校已自动修正：{initial_reason}"
         updated = _apply_auto_fix(pipeline, current, best_suggestion, fix_note)
@@ -327,12 +338,15 @@ def _fix_flagged_entry_fast(
     original_tr = (entry.translation or "").strip()
     reason = verdict.reason or "表达不够准确自然"
     suggestion = _clean_suggestion(entry.original, verdict.suggestion)
+    excl = pipeline._resolve_exclusion_matcher(None)
 
     if (
         direct_suggestion_first
         and suggestion
         and suggestion != original_tr
-        and check_translation_quality(entry.original, suggestion).passed
+        and check_translation_quality(
+            entry.original, suggestion, exclusion_matcher=excl
+        ).passed
     ):
         cand_entry = Entry(
             id=entry.id,
@@ -366,7 +380,9 @@ def _fix_flagged_entry_fast(
         outcome.ok
         and candidate
         and candidate != original_tr
-        and check_translation_quality(entry.original, candidate).passed
+        and check_translation_quality(
+            entry.original, candidate, exclusion_matcher=excl
+        ).passed
     ):
         note = f"已按审校要求重译：{reason}"
         updated = _apply_auto_fix(pipeline, outcome.entry, candidate, note)
@@ -376,7 +392,9 @@ def _fix_flagged_entry_fast(
     if (
         suggestion
         and suggestion != original_tr
-        and check_translation_quality(entry.original, suggestion).passed
+        and check_translation_quality(
+            entry.original, suggestion, exclusion_matcher=excl
+        ).passed
     ):
         note = f"AI 审校已自动修正：{reason}"
         updated = _apply_auto_fix(pipeline, entry, suggestion, note)

@@ -3,10 +3,10 @@ chcp 65001 >nul 2>nul
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
 rem ============================================================
-rem  UL10nForge v2 - One-Click Portable Launcher (ASCII + CRLF)
+rem  UL10nForge - Portable Launcher (ASCII + CRLF)
 rem ============================================================
-title UL10nForge v2
-setlocal enabledelayedexpansion
+title UL10nForge
+setlocal
 cd /d "%~dp0"
 
 set "PY=python"
@@ -28,10 +28,10 @@ if "%PY%"=="python" (
     )
 )
 
-%PY% -c "import fastapi, uvicorn, httpx, UnityPy" >nul 2>nul
+"%PY%" -c "import fastapi, uvicorn, httpx, pydantic, UnityPy" >nul 2>nul
 if errorlevel 1 (
     echo [INFO] Installing dependencies...
-    %PY% -m pip install -r requirements.txt
+    "%PY%" -m pip install -r requirements.txt
     if errorlevel 1 (
         echo [ERROR] Dependency installation failed.
         pause
@@ -39,7 +39,7 @@ if errorlevel 1 (
     )
 )
 
-echo [INFO] Starting UL10nForge v2...
-%PY% main.py %*
+echo [INFO] Starting UL10nForge...
+"%PY%" main.py %*
 if errorlevel 1 pause
 exit /b %errorlevel%

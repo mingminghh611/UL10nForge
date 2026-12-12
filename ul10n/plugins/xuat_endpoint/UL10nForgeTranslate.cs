@@ -10,8 +10,8 @@ using XUnity.AutoTranslator.Plugin.Core.Web;
 
 [assembly: AssemblyTitle("UL10nForgeTranslate")]
 [assembly: AssemblyProduct("UL10nForgeTranslate")]
-[assembly: AssemblyVersion("1.0.4.0")]
-[assembly: AssemblyFileVersion("1.0.4.0")]
+[assembly: AssemblyVersion("1.0.7.0")]
+[assembly: AssemblyFileVersion("1.0.7.0")]
 
 namespace UL10nForge.Endpoint
 {
@@ -57,7 +57,15 @@ namespace UL10nForge.Endpoint
             if (delay > 1.0f) delay = 1.0f;
             _delaySeconds = delay;
 
-            Uri uri = new Uri(_endpoint);
+            Uri uri;
+            try
+            {
+                uri = new Uri(_endpoint);
+            }
+            catch (Exception ex)
+            {
+                throw new EndpointInitializationException("Invalid [UL10nForge] Url: " + ex.Message);
+            }
             context.DisableCertificateChecksFor(uri.Host);
             try
             {
@@ -120,7 +128,11 @@ namespace UL10nForge.Endpoint
             string[] parsed = DecodeTranslationsJson(data);
             if (parsed == null)
             {
-                if (expectLen == 1)
+                string trimmed = data.TrimStart();
+                // NEVER write raw JSON error objects or HTML error pages into game UI / translation cache!
+                if (expectLen == 1 && !trimmed.StartsWith("{", StringComparison.Ordinal)
+                    && !trimmed.StartsWith("[", StringComparison.Ordinal)
+                    && !trimmed.StartsWith("<", StringComparison.Ordinal))
                 {
                     context.Complete(data);
                     return;
@@ -179,10 +191,26 @@ namespace UL10nForge.Endpoint
                 else if (c == '\n') sb.Append("\\n");
                 else if (c == '\r') sb.Append("\\r");
                 else if (c == '\t') sb.Append("\\t");
-                else if (c < 0x20)
+                else if (c < 0x20 || c == '\u2028' || c == '\u2029')
                 {
                     sb.Append("\\u");
                     sb.Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
+                }
+                else if (char.IsHighSurrogate(c))
+                {
+                    if (i + 1 < s.Length && char.IsLowSurrogate(s[i + 1]))
+                    {
+                        sb.Append(c);
+                        sb.Append(s[++i]);
+                    }
+                    else
+                    {
+                        sb.Append("\\uFFFD");
+                    }
+                }
+                else if (char.IsLowSurrogate(c))
+                {
+                    sb.Append("\\uFFFD");
                 }
                 else
                 {
@@ -213,6 +241,12 @@ namespace UL10nForge.Endpoint
                 if (json[i] == ']')
                 {
                     return items.ToArray();
+                }
+                if (i + 4 <= n && string.Compare(json, i, "null", 0, 4, StringComparison.Ordinal) == 0)
+                {
+                    items.Add("");
+                    i += 4;
+                    continue;
                 }
                 if (json[i] != '"')
                 {

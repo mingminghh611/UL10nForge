@@ -52,16 +52,23 @@ _ZH_NUM_RE = re.compile(r"[零一二两三四五六七八九十百千万亿]")
 # and Dialogue-System / Yarn / Naninovel short control tags ([p], [w], [wait=0.5], [em1], [/em1], [var=HP])
 # while leaving normal spaced English UI bracket text like `[Press E to open]` translatable!
 _PLACEHOLDER_RE = re.compile(
-    r"(\{\{[0-9A-Za-z_]+\}\}|\{[0-9A-Za-z_.:,=+-]+\}|%[0-9$.+-]*[sdifuxX%]|\$\{[A-Za-z0-9_.]+\})"
+    r"(\{\{[0-9A-Za-z_]+\}\}|\{[0-9A-Za-z_.:,=+-]+\}|%%|(?<![0-9])%[0-9$.+-]*[lhL]?[sdifuxXceg]|\$\{[A-Za-z0-9_.]+\})"
 )
+# Protect VN/dialogue engine control tags ([p], [w], [l], [r], [np], [em1], [/tag], [wait=0.5], {w=0.5})
+# without freezing TitleCase English UI bracket labels like `[Locked]`, `[Completed]`, `[Paused]`!
 _VN_CONTROL_TAG_RE = re.compile(
-    r"\[/?[A-Za-z][A-Za-z0-9_.:-]{0,16}(?:=[^\]\s]{1,28})?\]|\{[A-Za-z][A-Za-z0-9_]*=[^\}\s]{1,24}\}"
+    r"\[/[A-Za-z][A-Za-z0-9_.:-]{0,16}\]"
+    r"|\[[A-Za-z][A-Za-z0-9_.:-]{0,16}=[^\]\s]{1,28}\]"
+    r"|\[(?:p|w|l|r|np|cm|er|lr|wait|br|cr|hr|em\d*|b|i|u|s)\]"
+    r"|\{[A-Za-z][A-Za-z0-9_]*=[^\}\s]{1,24}\}"
 )
 _RICHTEXT_TAG_RE = re.compile(
-    r"</?[A-Za-z][A-Za-z0-9_-]*(?:=[^<>]*|\s+[A-Za-z_][A-Za-z0-9_-]*=[^<>]*)?/?>"
+    r"<#[0-9A-Fa-f]{3,8}>"
+    r"|<sprite\s+\"[^\"]+\"[^<>]*/?>"
+    r"|</?[A-Za-z][A-Za-z0-9_-]*(?:=[^<>]*|\s+[A-Za-z_][A-Za-z0-9_-]*=[^<>]*)?/?>"
 )
 _OUTER_WRAP_TAG_RE = re.compile(
-    r"^\s*(<([A-Za-z][A-Za-z0-9_-]*)(?:=[^<>]*)?>)(.+?)(</\2>)\s*$",
+    r"^\s*(<(?:#[0-9A-Fa-f]{3,8}|([A-Za-z][A-Za-z0-9_-]*)(?:=[^<>]*)?)>)(.+?)(</(?:color|\2)>)\s*$",
     re.S | re.I,
 )
 _INLINE_SELF_TAG_RE = re.compile(
@@ -71,8 +78,8 @@ _INLINE_SELF_TAG_RE = re.compile(
 _ONLY_SYMBOL_NUM_RE = re.compile(r"^[\s0-9.,:;!?+\-*/=%$€£¥()\[\]{}<>|_~`#@&^'\"\\/]+$")
 _VERSION_STRING_RE = re.compile(r"^(?:v|ver\.?|build)\s*\d+(?:\.\d+){1,3}[a-z0-9\-]*$", re.I)
 
-# Numbers (supports European thousands like 200.000 and Chinese 万/亿 multipliers)
-_NUM_RE = re.compile(r"(?<![A-Za-z0-9])(\d+(?:[.,]\d+)?)\s*(万|亿|million|billion|k|K)?")
+# Numbers (supports multi-comma thousands like 1,000,000, European 200.000, and 万/亿 multipliers)
+_NUM_RE = re.compile(r"(?<![A-Za-z0-9])(\d{1,3}(?:,\d{3})+|\d+(?:[.,]\d+)?)\s*(万|亿|million|billion|k|K)?")
 _FROZEN_TOKEN_RE = re.compile(r"⟦S\d+⟧")
 _LEAKED_FIELD_PREFIX_RE = re.compile(
     r"^(?:cv|ui|style|translate|translation|notes|按钮|标签|语境|术语|前文|要求|修正)\s*[:：]",
@@ -144,6 +151,11 @@ class ExclusionMatcher:
             if rule.lower().startswith("re:"):
                 expr = rule[3:].strip()
                 if not expr:
+                    continue
+                from ul10n.core.models import is_safe_regex_pattern
+
+                if not is_safe_regex_pattern(expr):
+                    compiled.append((rule, expr.casefold(), None))
                     continue
                 try:
                     compiled.append((rule, None, re.compile(expr, re.IGNORECASE)))
@@ -292,17 +304,31 @@ def check_translation_quality(
     if not tr:
         return QualityCheckResult(False, ("译文为空",))
 
-    # 1. Placeholder preservation & hallucinated internal freeze-token guard
+    # 1. Placeholder preservation (exact multiset parity prevents Unity string.Format FormatException!)
     src_ph = extract_placeholders(src)
-    if src_ph:
-        tr_ph = extract_placeholders(tr)
-        for ph in src_ph:
+    tr_ph = extract_placeholders(tr)
+    if src_ph or tr_ph:
+        for ph in dict.fromkeys(src_ph):
             if tr_ph.count(ph) < src_ph.count(ph):
                 reasons.append(f"占位符缺失: {ph}")
                 break
+        if not reasons:
+            for ph in dict.fromkeys(tr_ph):
+                if tr_ph.count(ph) > src_ph.count(ph):
+                    reasons.append(f"译文多出异常占位符: {ph}")
+                    break
 
     if _FROZEN_TOKEN_RE.search(tr) and not _FROZEN_TOKEN_RE.search(src):
         reasons.append("译文包含异常内部标记 ⟦S...⟧")
+
+    # 1b. VN / dialogue-engine control tag parity ([wait=0.5], [p], [/em1], {w=0.5})
+    src_vn = _VN_CONTROL_TAG_RE.findall(src)
+    if src_vn:
+        tr_vn = _VN_CONTROL_TAG_RE.findall(tr)
+        for tag in dict.fromkeys(src_vn):
+            if tr_vn.count(tag) < src_vn.count(tag):
+                reasons.append(f"控制标记缺失: {tag}")
+                break
 
     # 2. Rich-text tag count, open/close pairing parity, attribute integrity & hallucinated tag guard
     src_tags = extract_tags(src)
@@ -355,24 +381,29 @@ def check_translation_quality(
         elif (":" not in src and "：" not in src) and _LEAKED_FIELD_PREFIX_RE.match(tr):
             reasons.append("译文包含异常字段前缀（疑似提示词泄漏）")
 
-    # 5. Severe length runaway (model hallucinating/looping)
+    # 5. Severe length runaway (model hallucinating/looping — covers short strings too)
     if len(src) >= 10 and len(tr) > max(len(src) * 4, 240):
         reasons.append("译文异常过长（疑似循环续写）")
+    elif 0 < len(src) < 10 and len(tr) > max(len(src) * 8, 120):
+        reasons.append("短词条译文异常过长（疑似循环续写）")
 
-    # 6. Numeric sanity check (also catches when ALL numbers vanished from translation!)
+    # 6. Numeric sanity check (handles mixed Arabic + Chinese numerals cleanly)
     src_nums = _parse_numbers(src)
     if src_nums and len(src_nums) <= 4:
         tr_nums = _parse_numbers(tr)
         has_zh_num = bool(_ZH_NUM_RE.search(tr_plain))
         for num in src_nums:
             if num > 10:
-                if tr_nums:
-                    if not any(abs(num - tn) <= max(1e-6, abs(num) * 0.01) for tn in tr_nums):
-                        reasons.append(f"数值不一致: {int(num) if num.is_integer() else num}")
-                        break
-                elif not has_zh_num:
-                    reasons.append(f"数值丢失: {int(num) if num.is_integer() else num}")
-                    break
+                if any(abs(num - tn) <= max(1e-6, abs(num) * 0.01) for tn in tr_nums):
+                    continue
+                if has_zh_num:
+                    continue
+                reasons.append(
+                    f"数值不一致: {int(num) if num.is_integer() else num}"
+                    if tr_nums
+                    else f"数值丢失: {int(num) if num.is_integer() else num}"
+                )
+                break
 
     # 7. User-configured per-project output exclusion rules
     if exclusion_matcher is not None:
@@ -383,12 +414,25 @@ def check_translation_quality(
     return QualityCheckResult(not reasons, tuple(reasons))
 
 
+_REASONING_BLOCK_RE = re.compile(
+    r"<(?:think|thought|thinking|reasoning)>.*?</(?:think|thought|thinking|reasoning)>|\[THINK\].*?\[/THINK\]",
+    re.S | re.I,
+)
+_REASONING_OPEN_RE = re.compile(r"<(?:think|thought|thinking|reasoning)>|\[THINK\]", re.I)
+_REASONING_CLOSE_RE = re.compile(r"</(?:think|thought|thinking|reasoning)>|\[/THINK\]", re.I)
+
+
 def clean_model_output(text: str) -> str:
-    """Strip common model wrapper noise (think blocks, quotes, markdown fences, prefixes, || echoes)."""
-    s = re.sub(r"<think>.*?</think>", "", (text or ""), flags=re.S | re.I).strip()
-    if "<think>" in s.lower() and "</think>" not in s.lower():
-        idx = s.lower().find("<think>")
-        s = s[:idx].strip()
+    """Strip common model wrapper noise (reasoning/think blocks, quotes, markdown fences, prefixes, || echoes)."""
+    s = _REASONING_BLOCK_RE.sub("", (text or "")).strip()
+    # Unmatched closing tag (e.g. llama.cpp / DeepSeek prompt template prefilled `<think>` in assistant prefix)
+    m_close = _REASONING_CLOSE_RE.search(s)
+    if m_close and not _REASONING_OPEN_RE.search(s[: m_close.start()]):
+        s = s[m_close.end() :].strip()
+    # Unclosed opening tag (truncated mid-thought)
+    m_open = _REASONING_OPEN_RE.search(s)
+    if m_open:
+        s = s[: m_open.start()].strip()
     if s.startswith("```"):
         s = re.sub(r"^```[A-Za-z0-9_-]*\s*|\s*```$", "", s).strip()
     s = _OUTPUT_PREFIX_RE.sub("", s).strip()
@@ -405,10 +449,25 @@ def clean_model_output(text: str) -> str:
 
 
 def restore_missing_tags(original: str, translation: str) -> str:
-    """Light mechanical self-heal for outer wrapping rich-text tags (e.g. <color=...>text</color>)."""
-    m = re.fullmatch(r"(<[A-Za-z][A-Za-z0-9_-]*(?:=[^<>]*)?>)(.+?)(</[A-Za-z][A-Za-z0-9_-]*>)", original.strip(), re.S)
+    """Light mechanical self-heal for matched outer wrapping rich-text tags (e.g. <color=...>text</color>)."""
+    m = re.fullmatch(
+        r"(<(?:#[0-9A-Fa-f]{3,8}|([A-Za-z][A-Za-z0-9_-]*)(?:=[^<>]*)?)>)(.+?)(</(?:color|\2)>)",
+        original.strip(),
+        re.S | re.I,
+    )
     if m:
-        open_tag, _, close_tag = m.groups()
+        open_tag, tag_name, inner, close_tag = m.groups()
+        # Verify <#hex> only pairs with </color> and inner does not contain nested/sibling spans of the same tag
+        if open_tag.startswith("<#"):
+            if close_tag.casefold() != "</color>":
+                return translation
+            if re.search(r"</?color(?:\b|=|>)|<#[0-9A-Fa-f]{3,8}>", inner, re.I):
+                return translation
+        else:
+            if not tag_name or close_tag.casefold() != f"</{tag_name.casefold()}>":
+                return translation
+            if re.search(rf"</?{re.escape(tag_name)}(?:\b|=|>)", inner, re.I):
+                return translation
         if open_tag not in translation and close_tag not in translation:
             return f"{open_tag}{translation.strip()}{close_tag}"
     return translation
@@ -530,15 +589,24 @@ def protect_inline_markup(text: str) -> tuple[str, list[tuple[str, str]], list[t
     outer_tags: list[tuple[str, str]] = []
     core = text or ""
 
-    # Peel up to 3 balanced outer wrapping tags (e.g. <b><color=#ff0>Alert</color></b>)
+    # Peel up to 3 balanced outer wrapping tags (e.g. <b><color=#ff0>Alert</color></b>, <#FF0000>Alert</color>)
     for _ in range(3):
         m = _OUTER_WRAP_TAG_RE.match(core)
         if not m:
             break
         open_tag, tag_name, inner, close_tag = m.groups()
-        # Only peel if the same tag name does NOT appear unclosed/re-opened inside `inner`
-        if re.search(rf"</?{re.escape(tag_name)}(?:\b|=|>)", inner, re.I):
-            break
+        is_hex_color = open_tag.startswith("<#")
+        if is_hex_color:
+            if close_tag.casefold() != "</color>":
+                break
+            if re.search(r"</?color(?:\b|=|>)|<#[0-9A-Fa-f]{3,8}>", inner, re.I):
+                break
+        else:
+            if not tag_name or close_tag.casefold() != f"</{tag_name.casefold()}>":
+                break
+            # Only peel if the same tag name does NOT appear unclosed/re-opened inside `inner`
+            if re.search(rf"</?{re.escape(tag_name)}(?:\b|=|>)", inner, re.I):
+                break
         if not inner.strip():
             break
         outer_tags.append((open_tag, close_tag))

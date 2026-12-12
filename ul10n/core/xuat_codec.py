@@ -187,10 +187,10 @@ def compile_xuat_regex_entry(original: str, translation: str) -> str | None:
     if len(static_text) < 3 or not any(c.isalpha() for c in static_text):
         return None
 
-    # Build regex pattern and placeholder -> capture group mapping
+    # Build regex pattern and sequential placeholder capture mapping (supports repeated tokens like %d / %d)
     parts: list[str] = ["^"]
     pos = 0
-    ph_to_group: dict[str, int] = {}
+    ph_groups: list[tuple[str, int]] = []
     group_idx = 0
     for m in matches:
         lit = original[pos : m.start()]
@@ -198,7 +198,7 @@ def compile_xuat_regex_entry(original: str, translation: str) -> str | None:
             parts.append(re.escape(lit))
         token = m.group(1)
         group_idx += 1
-        ph_to_group.setdefault(token, group_idx)
+        ph_groups.append((token, group_idx))
         # Numeric format specifiers match digits; generic placeholders match non-greedy text
         if token in ("%d", "%i") or token.endswith((":0}", ":N0}", ":D}")):
             parts.append(r"(\d+)")
@@ -217,12 +217,15 @@ def compile_xuat_regex_entry(original: str, translation: str) -> str | None:
     if '"' in pattern or "=" in pattern or "//" in pattern:
         return None
 
-    # Replace placeholders in translation with XUAT capture refs ($1, $2, ...)
+    # Replace placeholders in translation sequentially using ${n} when followed by digits
     replaced = translation
-    for token, grp in ph_to_group.items():
-        if token not in replaced:
+    for token, grp in ph_groups:
+        idx = replaced.find(token)
+        if idx < 0:
             return None
-        replaced = replaced.replace(token, f"${grp}")
+        after_ch = replaced[idx + len(token) : idx + len(token) + 1]
+        ref = f"${{{grp}}}" if after_ch.isdigit() else f"${grp}"
+        replaced = replaced[:idx] + ref + replaced[idx + len(token) :]
     # Ensure regex compiles cleanly in Python (validates balanced syntax)
     try:
         re.compile(pattern)
@@ -293,6 +296,43 @@ def render_xuat_dict_text(
     return "\n".join(lines) + "\n", exported, skipped_lossy, len(regex_lines)
 
 
+def _atomic_write_utf8(target: Path, text: str) -> None:
+    """Atomically write UTF-8 (no BOM) text via temp file + os.replace with Windows lock retry."""
+    import os
+    import threading
+    import time
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with tmp.open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        last_err: OSError | None = None
+        for attempt in range(5):
+            try:
+                os.replace(tmp, target)
+                return
+            except OSError as exc:
+                last_err = exc
+                if getattr(exc, "winerror", None) in (5, 32, 33) and attempt < 4:
+                    time.sleep(0.05 * (attempt + 1))
+                    continue
+                raise
+        if last_err is not None:
+            raise last_err
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
 def export_xuat_file(
     entries: list[Entry],
     out_path: str | Path,
@@ -300,7 +340,7 @@ def export_xuat_file(
     include_regex: bool = False,
     sanitize_legacy_symbols: bool = False,
 ) -> ExportStats:
-    """Export publishable translated/edited entries to a UTF-8 (no BOM) XUAT file."""
+    """Export publishable translated/edited entries to a UTF-8 (no BOM) XUAT file atomically."""
     target = Path(out_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     text, exported, skipped_lossy, regex_rules = render_xuat_dict_text(
@@ -309,7 +349,7 @@ def export_xuat_file(
         sanitize_legacy_symbols=sanitize_legacy_symbols,
     )
     # UTF-8 without BOM (XUAT treats BOM as part of first line's key!)
-    target.write_text(text, encoding="utf-8", newline="\n")
+    _atomic_write_utf8(target, text)
     return ExportStats(
         path=target,
         exported=exported,
@@ -346,7 +386,7 @@ def prune_xuat_auto_file(auto_path: str | Path, managed_originals: set[str]) -> 
     if removed > 0:
         new_text = ("\n".join(kept) + "\n") if kept else ""
         try:
-            p.write_text(new_text, encoding="utf-8", newline="\n")
+            _atomic_write_utf8(p, new_text)
         except OSError:
             return 0
     return removed

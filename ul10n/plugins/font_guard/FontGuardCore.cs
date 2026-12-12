@@ -76,7 +76,9 @@ namespace UL10nForge.FontGuard
         private static readonly Dictionary<int, bool> PatchedUnityFontIds = new Dictionary<int, bool>();
         private static readonly Dictionary<int, bool> PatchedUiToolkitFontIds = new Dictionary<int, bool>();
         private static readonly Dictionary<int, bool> HealedShaderIds = new Dictionary<int, bool>();
-        private static readonly uint[] CjkProbeCodepoints = new uint[] { 0x7684u, 0x4E2Du, 0x6587u, 0x662Fu }; // 的 中 文 是
+        // Strictly Simplified-Chinese-only codepoints ABSENT from Japanese JIS X 0208
+        // (avoids Japanese Joyo Kanji like 的/中/文/是 fooling HasCjkGlyphs on JP Unity games!)
+        private static readonly uint[] CjkProbeCodepoints = new uint[] { 0x8FD9u, 0x4EECu, 0x8BF4u, 0x6CA1u, 0x8BF7u, 0x8BA9u }; // 这 们 说 没 请 让
 
         private static object _managedUiToolkitFont;
         private static object _cachedLiveShader;
@@ -130,20 +132,64 @@ namespace UL10nForge.FontGuard
         public static void RunSceneLoadedPass(bool isAdditive)
         {
             if (_config == null) return;
-            // CRITICAL PERF FIX ("走路卡顿"): Open-world / 3D Unity games stream map chunks via
-            // LoadSceneMode.Additive while the player walks. Never run FindObjectsOfType /
-            // FindObjectsOfTypeAll scans on additive chunk loads once TMP fallback is healthy!
+            DateTime now = DateTime.UtcNow;
+            // CRITICAL PERF FIX ("走路卡顿"): On additive map-chunk loads once TMP is healthy,
+            // NEVER run FindObjectsOfType scene component scans — only run a throttled, cached
+            // asset-only pass so dynamically streamed UI/dialogue fonts still get CJK fallbacks.
             if (isAdditive && IsTmpHealthy)
             {
+                if ((now - _lastScenePassUtc).TotalSeconds < 4.0) return;
+                _lastScenePassUtc = now;
+                RunIncrementalFontAssetPass();
                 return;
             }
-            DateTime now = DateTime.UtcNow;
             if (IsTmpHealthy && (now - _lastScenePassUtc).TotalSeconds < 2.5)
             {
                 return;
             }
             _lastScenePassUtc = now;
             RunGuardPass(false);
+        }
+
+        private static void RunIncrementalFontAssetPass()
+        {
+            try
+            {
+                if (ManagedTmpFallbacks.Count > 0)
+                {
+                    Type tmpFontType = FindType("TMPro.TMP_FontAsset");
+                    if (tmpFontType != null)
+                    {
+                        List<object> allFonts = FindAllLoadedObjects(tmpFontType);
+                        for (int i = 0; i < allFonts.Count; i++)
+                        {
+                            object gameFont = allFonts[i];
+                            if (IsUnityNull(gameFont) || IsManagedTmpFont(gameFont)) continue;
+                            int fid = GetUnityInstanceId(gameFont);
+                            if (fid != 0 && PatchedFontIds.ContainsKey(fid)) continue;
+                            object perList = GetOrInitPerFontFallbackList(gameFont);
+                            if (perList != null)
+                            {
+                                bool anyHere = false;
+                                for (int j = 0; j < ManagedTmpFallbacks.Count; j++)
+                                {
+                                    object mf = ManagedTmpFallbacks[j];
+                                    if (!IsUnityNull(mf) && ListAddItem(perList, mf)) anyHere = true;
+                                }
+                                if (fid != 0 && (anyHere || ListContainsUnityObj(perList, ManagedTmpFallbacks[0])))
+                                {
+                                    PatchedFontIds[fid] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (_config.EnableUiToolkit) GuardUiToolkit();
+                if (_config.EnableLegacyTextFix) PatchLoadedUnityFontFallbacks();
+            }
+            catch
+            {
+            }
         }
 
         public static bool IsAdditiveLoadMode(object mode)
@@ -1591,7 +1637,7 @@ namespace UL10nForge.FontGuard
         private static bool SmokeTestDynamicTmp(object tmpFont)
         {
             if (IsUnityNull(tmpFont)) return false;
-            const string probe = "的一是在中文测试「」";
+            const string probe = "这们说没请让的一是在中文测试「」";
             try
             {
                 Type t = tmpFont.GetType();
@@ -2025,6 +2071,20 @@ namespace UL10nForge.FontGuard
                     charAdd.Invoke(charList, new object[] { cObj });
                 }
 
+                // Ensure m_UsedGlyphRects / m_FreeGlyphRects are non-null for TMP 2.1+/3.x ReadFontAssetDefinition()
+                string[] rectLists = new string[] { "m_UsedGlyphRects", "m_FreeGlyphRects" };
+                for (int rIdx = 0; rIdx < rectLists.Length; rIdx++)
+                {
+                    if (GetPropOrField(fontAsset, tmpFontType, rectLists[rIdx]) == null)
+                    {
+                        Type rlt = GetMemberValueType(tmpFontType, rectLists[rIdx], false);
+                        if (rlt != null)
+                        {
+                            try { SetPropOrField(fontAsset, tmpFontType, rectLists[rIdx], Activator.CreateInstance(rlt)); } catch { }
+                        }
+                    }
+                }
+
                 InvokeReadFontDefinition(fontAsset);
                 return HasCjkGlyphs(fontAsset);
             }
@@ -2218,7 +2278,29 @@ namespace UL10nForge.FontGuard
             {
                 object ts = settingsList[i];
                 if (IsUnityNull(ts)) continue;
-                object fb = GetPropOrField(ts, ts.GetType(), "fallbackFontAssets");
+                Type curTsType = ts.GetType();
+                object fb = GetPropOrField(ts, curTsType, "fallbackFontAssets")
+                    ?? GetPropOrField(ts, curTsType, "m_FallbackFontAssets");
+                if (fb == null)
+                {
+                    Type listType = GetMemberValueType(curTsType, "m_FallbackFontAssets", false)
+                        ?? GetMemberValueType(curTsType, "fallbackFontAssets", false);
+                    if (listType != null)
+                    {
+                        try
+                        {
+                            object created = Activator.CreateInstance(listType);
+                            if (SetPropOrField(ts, curTsType, "m_FallbackFontAssets", created)
+                                || SetPropOrField(ts, curTsType, "fallbackFontAssets", created))
+                            {
+                                fb = created;
+                            }
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
                 if (fb != null) ListAddItem(fb, _managedUiToolkitFont);
             }
 
@@ -2679,14 +2761,27 @@ namespace UL10nForge.FontGuard
                     char cjk = FindFirstCjkChar(txt);
                     if (cjk == '\0') continue;
                     object curFont = GetPropOrField(lbl, uiLabelType, "trueTypeFont");
-                    if (IsUnityNull(curFont)) continue;
-                    if (UnityFontSupportsCjk(curFont, fontType, hasCharMi, cjk)) continue;
+                    if (!IsUnityNull(curFont))
+                    {
+                        if (UnityFontSupportsCjk(curFont, fontType, hasCharMi, cjk)) continue;
+                    }
+                    else
+                    {
+                        // NGUI bitmapFont fallback: if UILabel uses a bitmap font (trueTypeFont == null),
+                        // check if bitmapFont is present and switch to dynamic trueTypeFont for CJK rendering.
+                        object bmp = GetPropOrField(lbl, uiLabelType, "bitmapFont");
+                        if (IsUnityNull(bmp)) continue;
+                    }
                     int fsize = 24;
                     object fsObj = GetPropOrField(lbl, uiLabelType, "fontSize");
                     if (fsObj != null) { try { fsize = Convert.ToInt32(fsObj); } catch { } }
                     object osFont = GetOrCreateOsFont(fontType, fsize);
                     if (!IsUnityNull(osFont))
                     {
+                        if (IsUnityNull(curFont))
+                        {
+                            SetPropOrField(lbl, uiLabelType, "bitmapFont", null);
+                        }
                         SetPropOrField(lbl, uiLabelType, "trueTypeFont", osFont);
                     }
                 }
@@ -2704,12 +2799,20 @@ namespace UL10nForge.FontGuard
             }
             if (OsFontCache.Count > 32)
             {
-                // Return any existing valid cached font rather than failing completely
+                // Pick the closest valid cached size bucket instead of an arbitrary dictionary entry
+                object best = null;
+                int bestDiff = int.MaxValue;
                 foreach (KeyValuePair<int, object> kv in OsFontCache)
                 {
-                    if (!IsUnityNull(kv.Value)) return kv.Value;
+                    if (IsUnityNull(kv.Value)) continue;
+                    int diff = Math.Abs(kv.Key - bucket);
+                    if (diff < bestDiff)
+                    {
+                        bestDiff = diff;
+                        best = kv.Value;
+                    }
                 }
-                return null;
+                return best;
             }
 
             // 1) Preferred: OS multi-family dynamic font (IL2CPP-safe array overload -> Internal_CreateDynamicFont -> single-string)

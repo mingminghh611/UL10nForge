@@ -6,7 +6,7 @@ using BepInEx;
 
 namespace UL10nForge.FontGuard
 {
-    [BepInPlugin("com.ul10nforge.fontguard", "UL10nForge FontGuard", "1.0.6")]
+    [BepInPlugin("com.ul10nforge.fontguard", "UL10nForge FontGuard", "1.0.7")]
     [BepInDependency("gravydevsupreme.xunity.autotranslator", BepInDependency.DependencyFlags.SoftDependency)]
     public sealed class FontGuardMonoPlugin : BaseUnityPlugin
     {
@@ -49,6 +49,10 @@ namespace UL10nForge.FontGuard
         {
             try
             {
+                TextGetterCompatPatch.Install(
+                    delegate(string msg) { Logger.LogInfo(msg); },
+                    delegate(string msg) { Logger.LogWarning(msg); }
+                );
                 string cfgPath = Path.Combine(Paths.ConfigPath, "ul10n_fontguard.ini");
                 FontGuardConfig cfg = FontGuardConfig.Load(cfgPath, Paths.GameRootPath);
                 FontGuardCore.Initialize(
@@ -270,8 +274,21 @@ namespace UL10nForge.FontGuard
             return true;
         }
 
-        private static bool IsKnownUiFrameworkAssembly(Assembly asm)
+        private static bool IsKnownUiFrameworkCaller(Type dt, Assembly asm)
         {
+            if (dt != null)
+            {
+                string full = dt.FullName ?? "";
+                if (full.StartsWith("Febucci.", StringComparison.OrdinalIgnoreCase)
+                    || full.StartsWith("TMPro.", StringComparison.OrdinalIgnoreCase)
+                    || full.StartsWith("FairyGUI.", StringComparison.OrdinalIgnoreCase)
+                    || dt.Name == "UILabel"
+                    || dt.Name == "NGUIText"
+                    || dt.Name == "SuperTextMesh")
+                {
+                    return true;
+                }
+            }
             if (asm == null) return false;
             string fn = asm.FullName;
             if (string.IsNullOrEmpty(fn)) return false;
@@ -332,43 +349,45 @@ namespace UL10nForge.FontGuard
                 Assembly callerAsm = null;
                 Type callerType = null;
 
-                // Walk upward past our prefix, ReplaceTextWithOriginal, Harmony/MonoMod trampolines,
-                // XUnity's *_text_Hook wrappers, and the hooked get_text property itself.
-                for (int i = 1; i <= 16; i++)
+                // Single stack-trace capture (O(N) instead of O(N^2) per-frame StackFrame allocations)
+                StackFrame[] frames = null;
+                try { frames = new StackTrace(1, false).GetFrames(); }
+                catch { frames = null; }
+                if (frames != null)
                 {
-                    StackFrame sf;
-                    try { sf = new StackFrame(i, false); }
-                    catch { break; }
-                    MethodBase mb = (sf != null) ? sf.GetMethod() : null;
-                    if (mb == null) break; // Reached end of managed stack safely — ZERO NRE!
-
-                    Type dt = mb.DeclaringType;
-                    if (dt == null) continue; // Harmony dynamic method (DMD<...>)
-                    if (dt == typeof(TextGetterCompatPatch)) continue;
-                    if (dt == _helperType) continue;
-
-                    Assembly a = dt.Assembly;
-                    if (IsReflectionOrDetourFrame(dt, a)) continue;
-
-                    // Skip XUnity's getter hook wrappers (TMP_Text_text_Hook, Text_text_Hook, NGUI_Text_text_Hook)
-                    if (a == _xuatAsm && dt.Name != null && dt.Name.EndsWith("_text_Hook", StringComparison.Ordinal))
+                    int limit = frames.Length > 18 ? 18 : frames.Length;
+                    for (int i = 0; i < limit; i++)
                     {
-                        continue;
-                    }
+                        StackFrame sf = frames[i];
+                        MethodBase mb = (sf != null) ? sf.GetMethod() : null;
+                        if (mb == null) break;
 
-                    // Skip the hooked property getter itself (TMP_Text.get_text, Text.get_text, UILabel.get_text)
-                    string mName = mb.Name ?? "";
-                    if (mName == "get_text" || mName.IndexOf("get_text", StringComparison.Ordinal) >= 0)
-                    {
-                        if (dt == instType || dt.IsAssignableFrom(instType) || a == compAsm)
+                        Type dt = mb.DeclaringType;
+                        if (dt == null) continue;
+                        if (dt == typeof(TextGetterCompatPatch)) continue;
+                        if (dt == _helperType) continue;
+
+                        Assembly a = dt.Assembly;
+                        if (IsReflectionOrDetourFrame(dt, a)) continue;
+
+                        if (a == _xuatAsm && dt.Name != null && dt.Name.EndsWith("_text_Hook", StringComparison.Ordinal))
                         {
                             continue;
                         }
-                    }
 
-                    callerAsm = a;
-                    callerType = dt;
-                    break;
+                        string mName = mb.Name ?? "";
+                        if (mName == "get_text" || mName.IndexOf("get_text", StringComparison.Ordinal) >= 0)
+                        {
+                            if (dt == instType || dt.IsAssignableFrom(instType) || a == compAsm)
+                            {
+                                continue;
+                            }
+                        }
+
+                        callerAsm = a;
+                        callerType = dt;
+                        break;
+                    }
                 }
 
                 // Reached native boundary without a managed caller -> keep translated text safely
@@ -380,8 +399,8 @@ namespace UL10nForge.FontGuard
                 // Component reading its own text (including custom subclasses like UguiNovelText or UILabel) -> keep translated text
                 if (callerType == instType) return false;
 
-                // Standard UI framework internal rendering / layout -> keep translated text
-                if (IsKnownUiFrameworkAssembly(callerAsm)) return false;
+                // Standard UI framework & Asset Store text plugins (Text Animator, NGUI, SuperTextMesh) -> keep translated text
+                if (IsKnownUiFrameworkCaller(callerType, callerAsm)) return false;
 
                 // External game script caller (Assembly-CSharp, custom .asmdef, Fungus, Yarn, Naninovel, etc.) -> return OriginalText!
                 __1 = orig;

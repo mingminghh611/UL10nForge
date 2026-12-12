@@ -14,7 +14,8 @@ from pathlib import Path
 
 from ul10n.core.models import GameInfo
 
-_UNITY_VER_RE = re.compile(rb"\b((?:20\d{2}|6000|[45])\.\d+\.\d+[abfp]\d+)\b")
+_UNITY_VER_RE = re.compile(rb"(?:^|[^\d.])((?:20\d{2}|6000|[45])\.\d+\.\d+[abfpct]\d+(?:c\d+)?)(?![A-Za-z0-9])")
+_UNITY_VER_UTF16_RE = re.compile(r"((?:20\d{2}|6000|[45])\.\d+\.\d+[abfpct]\d+(?:c\d+)?)")
 _IGNORE_EXES = frozenset({
     "unitycrashhandler64.exe",
     "unitycrashhandler32.exe",
@@ -55,7 +56,8 @@ def _probe_unity_version(game_dir: Path, data_dir: Path | None) -> str:
             data_dir / "data.unity3d",
             data_dir / "level0",
         ])
-    candidates.append(game_dir / "UnityPlayer.dll")
+    player_dll = game_dir / "UnityPlayer.dll"
+    candidates.append(player_dll)
 
     for path in candidates:
         if not path.is_file():
@@ -68,14 +70,40 @@ def _probe_unity_version(game_dir: Path, data_dir: Path | None) -> str:
                 return m.group(1).decode("ascii", errors="ignore")
         except OSError:
             continue
+
+    # Fallback: UnityPlayer.dll stores VS_VERSION_INFO (UTF-16LE FileVersion) near the tail (.rsrc)
+    if player_dll.is_file():
+        try:
+            size = player_dll.stat().st_size
+            with player_dll.open("rb") as f:
+                tail_sz = min(size, 512 * 1024)
+                seek_pos = max(0, (size - tail_sz) & ~1)
+                f.seek(seek_pos)
+                tail = f.read()
+            m = _UNITY_VER_RE.search(tail)
+            if m:
+                return m.group(1).decode("ascii", errors="ignore")
+            for aligned in (tail, tail[1:]):
+                m16 = _UNITY_VER_UTF16_RE.search(aligned.decode("utf-16le", errors="ignore"))
+                if m16:
+                    return m16.group(1)
+        except OSError:
+            pass
     return ""
 
 
+def _is_valid_unity_data_dir(d: Path) -> bool:
+    return any(
+        (d / marker).exists()
+        for marker in ("globalgamemanagers", "mainData", "data.unity3d", "Managed", "il2cpp_data", "level0")
+    )
+
+
 def _find_unity_layout(game_dir: Path) -> tuple[Path | None, Path | None]:
-    """Locate (executable, *_Data) inside game_dir."""
+    """Locate (executable, *_Data) inside game_dir, preferring verified Unity data folders."""
     data_dirs = sorted(
         (p for p in game_dir.iterdir() if p.is_dir() and p.name.endswith("_Data")),
-        key=lambda p: p.name.casefold(),
+        key=lambda p: (0 if _is_valid_unity_data_dir(p) else 1, p.name.casefold()),
     )
     if data_dirs:
         data_dir = data_dirs[0]
@@ -263,7 +291,9 @@ def detect_game(game_dir: str | Path) -> GameInfo:
     ):
         runtime_type = "mono"
 
-    arch = detect_pe_arch(exe) if exe and exe.is_file() else "x64"
+    player_dll = root / "UnityPlayer.dll"
+    arch_target = player_dll if player_dll.is_file() else exe
+    arch = detect_pe_arch(arch_target) if arch_target and arch_target.is_file() else "x64"
     unity_version = _probe_unity_version(root, data_dir) if is_unity else ""
     name = exe.stem if exe else root.name
     protection_warning = detect_protection_markers(root) if is_unity else ""

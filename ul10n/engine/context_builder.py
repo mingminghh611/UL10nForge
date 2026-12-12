@@ -16,7 +16,8 @@ _CONTEXT_SYSTEM = (
     "3. 只输出严格 JSON 对象，不要任何额外解释。"
 )
 
-_PAIR_SPLIT_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9\s.'\-/:]{1,42}?)\s*(?:=|：|:|->|→)\s*(.+)$")
+_PAIR_SPLIT_RE = re.compile(r"^([^\s=：:→\r\n][^=：:→\r\n]{0,41}?)\s*(?:=|：|:|->|→)\s*(.+)$")
+_PAREN_PAIR_RE = re.compile(r"^([^\s（()）\r\n][^（()）\r\n]{0,41}?)\s*[（(]([^）)\r\n]{1,24})[）)]$")
 _GENERIC_UI_SKIP = frozenset({
     "ok", "yes", "no", "back", "next", "play", "exit", "quit", "save", "load",
     "on", "off", "menu", "pause", "resume", "settings", "options", "audio",
@@ -108,7 +109,8 @@ def parse_context_term_pairs(ctx: GameContext) -> list[tuple[str, str, str]]:
     seen: set[str] = set()
     for cat, items in (("角色", ctx.characters), ("术语", ctx.terms)):
         for raw in items or []:
-            m = _PAIR_SPLIT_RE.match((raw or "").strip())
+            s_raw = (raw or "").strip()
+            m = _PAIR_SPLIT_RE.match(s_raw) or _PAREN_PAIR_RE.match(s_raw)
             if not m:
                 continue
             src = m.group(1).strip()

@@ -196,7 +196,10 @@ def test_v3_bugfixes_security_source_lang_bulk_impact_bundle_and_live_batch(tmp_
         assert r_s2.status_code == 200
         assert r_s2.json()["settings"]["quote_style"] == "corner"
         assert r_s2.json()["settings"]["overlay_hotkey"] == "F8"
-        assert svc.settings().reason_role.api_key == "sk-test-4321"
+        # v1.0.7 security: reason_role with blank base_url does not copy translate_role's secret into DB
+        # (runtime_manager inherits translate_role key dynamically only when base_url is blank / same origin)
+        assert svc.settings().reason_role.api_key == ""
+        assert svc.settings().translate_role.api_key == "sk-test-4321"
 
         # 4. Bug #8: switching local -> api stops running local llama-server to free VRAM
         client.put("/api/settings", json={"translate_role": {"mode": "local"}})

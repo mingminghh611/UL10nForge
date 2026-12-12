@@ -118,7 +118,8 @@ def test_thinking_model_length_truncation_expands_max_tokens():
 
 def test_400_temperature_incompatibility_and_stale_keepalive_recovery():
     with patch.object(lc.urllib.request, "getproxies", return_value={}):
-        cli = LLMClient("https://api.openai.com/v1", "sk-test", "gpt-5-mini", max_retries=2)
+        # Reactive 400 fallback for an unknown/future fixed-temperature model
+        cli = LLMClient("https://api.openai.com/v1", "sk-test", "custom-fixed-temp-model", max_retries=2)
         seen_payloads: list[dict] = []
         attempt_idx = {"n": 0}
 
@@ -147,6 +148,27 @@ def test_400_temperature_incompatibility_and_stale_keepalive_recovery():
             assert "temperature" not in seen_payloads[2]
         finally:
             cli.close()
+
+        # Proactive OpenAI reasoning model (gpt-5-mini) omits temperature & uses max_completion_tokens on attempt 1
+        cli2 = LLMClient("https://api.openai.com/v1", "sk-test", "gpt-5-mini", max_retries=1)
+        proactive_payloads: list[dict] = []
+
+        def fake_post2(self_http, url, headers=None, json=None):
+            proactive_payloads.append(dict(json))
+            return _make_json_response(
+                200,
+                {"choices": [{"message": {"content": "继续冒险"}, "finish_reason": "stop"}]},
+                url=url,
+            )
+
+        try:
+            with patch.object(httpx.Client, "post", fake_post2):
+                res2 = cli2.chat([{"role": "user", "content": "Continue Adventure"}], temperature=0.2)
+            assert res2.content == "继续冒险"
+            assert "temperature" not in proactive_payloads[0]
+            assert proactive_payloads[0].get("max_completion_tokens") == 1024
+        finally:
+            cli2.close()
 
 
 def test_xuat_live_cloud_translation_under_broken_proxy(tmp_path: Path):

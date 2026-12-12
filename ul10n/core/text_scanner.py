@@ -27,6 +27,7 @@ _DISPLAY_SCRIPTS = frozenset({
     "TMP_Text",
     "Text",
     "TextMesh",
+    "UILabel",
 })
 # Strictly official structured localization table MonoBehaviour classes (zero code pollution)
 _LOCALIZATION_SCRIPTS = frozenset({
@@ -42,6 +43,7 @@ _BUNDLE_SCAN_TIME_BUDGET_SEC = 5.0
 _ASSET_PATTERNS = (
     "globalgamemanagers",
     "globalgamemanagers.assets",
+    "mainData",
     "level*",
     "sharedassets*.assets",
     "resources.assets",
@@ -58,13 +60,13 @@ _UNITY_INTERNAL_RE = re.compile(
     r"^(?:"
     r"UnityEngine\.|UnityEditor\.|Unity\.|System\.|TMPro\.|"
     r"Assets/|Resources/|Prefabs/|Sounds/|Audio/|Sprites/|Textures/|Shaders/|Materials/|Animations?/|Scenes?/|Fonts\s*&\s*Materials/|"
-    r"Hidden/|Standard\b|Universal Render Pipeline|Sprites/Default|"
+    r"Hidden/|Standard(?:\s*\(Specular setup\))?$|Universal Render Pipeline|Sprites/Default|"
     r"\[[A-Za-z0-9_]+\.[A-Za-z0-9_]+\(\)\]|"
     r"\[(?:DEBUG|INFO|WARN|ERROR|TRACE|StyleSelectorPart)[:\s\]]|"
     r"-\[(?:stringId|debug)\b|"
     r"<map\s+value=|\^\(|yyyy['\-]MM|"
     r"[A-Za-z0-9_]+_[A-Za-z0-9_]+(?:[:\s]|$)|"
-    r"Mouse [XY]|Mouse ScrollWheel|Fire[123]|Horizontal|Vertical|Submit|Cancel|"
+    r"(?:Mouse [XY]|Mouse ScrollWheel|Fire[123]|Horizontal|Vertical|Submit|Cancel)$|"
     r"Example\s*<sprite=|The\s*<(?:#|color=)[^>]+>count is:|"
     r"Lorem ipsum\b|Some random text\b|"
     r"http://|https://|www\."
@@ -242,10 +244,29 @@ def _resolve_script_class(
     return cls_name
 
 
+_PREFERRED_SOURCE_LOCALES = ("en", "ja", "ko", "ru")
+
+
 def _extract_localization_table_texts(cls_name: str, tree: dict) -> list[str]:
     """Extract strictly verified player-facing strings from Unity Localization or I2 Localization."""
     out: list[str] = []
     if cls_name == "StringTable":
+        # Avoid flooding max_entries with FR/DE/ES/PT duplicate tables when a StringTable has locale metadata
+        loc_meta = tree.get("m_LocaleId")
+        loc_code = ""
+        if isinstance(loc_meta, dict):
+            loc_code = str(loc_meta.get("m_Code") or "").strip().lower()
+        elif isinstance(loc_meta, str):
+            loc_code = loc_meta.strip().lower()
+        t_name = str(tree.get("m_Name") or "").strip().lower()
+        if loc_code:
+            base_loc = loc_code.split("-", 1)[0].split("_", 1)[0]
+            # Always skip Chinese target tables and non-supported secondary locales (keep EN/JA/KO/RU/FR/DE/ES source games!)
+            if base_loc in ("zh", "pt", "it", "pl", "tr", "vi", "th", "ar", "nl", "uk"):
+                return out
+        elif any(t_name.endswith(suf) for suf in ("_pt", "_it", "_pl", "_tr", "_vi", "_th", "_zh", "_zh-cn", "_zh-hans", "_zh-hant")):
+            return out
+
         rows = tree.get("m_TableData")
         if isinstance(rows, list):
             for row in rows:
@@ -256,6 +277,17 @@ def _extract_localization_table_texts(cls_name: str, tree: dict) -> list[str]:
     elif cls_name in ("LanguageSourceAsset", "LanguageSource"):
         msrc = tree.get("mSource")
         if isinstance(msrc, dict):
+            # Prefer English / Japanese / Korean source column index from mLanguages when present
+            pref_indices: list[int] = []
+            mlangs = msrc.get("mLanguages")
+            if isinstance(mlangs, list):
+                for pref in _PREFERRED_SOURCE_LOCALES:
+                    for idx, linfo in enumerate(mlangs):
+                        if not isinstance(linfo, dict):
+                            continue
+                        code = str(linfo.get("Code") or linfo.get("Name") or "").strip().lower()
+                        if code.startswith(pref) and idx not in pref_indices:
+                            pref_indices.append(idx)
             terms = msrc.get("mTerms")
             if isinstance(terms, list):
                 for item in terms:
@@ -263,11 +295,13 @@ def _extract_localization_table_texts(cls_name: str, tree: dict) -> list[str]:
                         continue
                     langs = item.get("Languages")
                     if isinstance(langs, list):
-                        # Pick first non-empty translatable source-language entry per term
-                        for txt in langs:
-                            if isinstance(txt, str) and txt.strip() and is_translatable(txt):
-                                out.append(txt)
-                                break
+                        order = pref_indices + [i for i in range(len(langs)) if i not in pref_indices]
+                        for i in order:
+                            if 0 <= i < len(langs):
+                                txt = langs[i]
+                                if isinstance(txt, str) and txt.strip() and is_translatable(txt):
+                                    out.append(txt)
+                                    break
     return out
 
 
@@ -277,9 +311,12 @@ def _scan_unitypy_env(
     add_fn,
     max_entries: int,
     report: StaticScanReport,
-) -> None:
+    shared_env_by_name: dict[str, object] | None = None,
+) -> dict[str, object]:
     """Scan one loaded UnityPy environment with strict component/table class whitelisting."""
-    env_by_name = {Path(k).name.casefold(): af for k, af in env.files.items()}
+    env_by_name: dict[str, object] = dict(shared_env_by_name) if shared_env_by_name else {}
+    for k, af in env.files.items():
+        env_by_name[Path(k).name.casefold()] = af
     script_cache: dict[tuple[str, int, int], str] = {}
 
     for obj in env.objects:
@@ -344,6 +381,7 @@ def _scan_unitypy_env(
         for s in _scan_length_prefixed_utf8(raw):
             if not add_fn(s, "ui"):
                 break
+    return env_by_name
 
 
 def _collect_safe_addressable_bundles(data_dir: Path) -> list[Path]:
@@ -429,14 +467,16 @@ def scan_unity_static_texts_detailed(
             if p.is_file() and not p.name.endswith((".resS", ".resource"))
         )
 
+    base_env_map: dict[str, object] = {}
     if files:
         try:
             env = UnityPy.load(*[str(f) for f in sorted(set(files))])
-            _scan_unitypy_env(env, add_fn=_add, max_entries=max_entries, report=report)
+            base_env_map = _scan_unitypy_env(env, add_fn=_add, max_entries=max_entries, report=report)
         except Exception:
             pass
 
     # Safe, strictly bounded read-only pass over Addressables `.bundle` archives (UI & Localization tables only)
+    # Pass `base_env_map` so MonoScript references pointing back to globalgamemanagers/resources resolve cleanly!
     if len(report.texts) < max_entries:
         bundles = _collect_safe_addressable_bundles(data_dir)
         deadline = time.monotonic() + _BUNDLE_SCAN_TIME_BUDGET_SEC
@@ -445,7 +485,13 @@ def scan_unity_static_texts_detailed(
                 break
             try:
                 b_env = UnityPy.load(str(bpath))
-                _scan_unitypy_env(b_env, add_fn=_add, max_entries=max_entries, report=report)
+                _scan_unitypy_env(
+                    b_env,
+                    add_fn=_add,
+                    max_entries=max_entries,
+                    report=report,
+                    shared_env_by_name=base_env_map,
+                )
             except Exception:
                 continue
 

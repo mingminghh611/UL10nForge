@@ -217,13 +217,17 @@ const sfx = (() => {
 /* ── Smooth Animated Stat Counter ──────────────────────────────────── */
 
 const _numAnimTargets = new WeakMap();
+const _REDUCED_MOTION_MQ =
+  typeof window !== "undefined" && window.matchMedia
+    ? window.matchMedia("(prefers-reduced-motion: reduce)")
+    : null;
 
 function animateNum(el, nextVal) {
   if (!el) return;
   const target = Number(nextVal) || 0;
   const prev = Number(el.dataset.numVal ?? el.textContent) || 0;
   el.dataset.numVal = String(target);
-  if (prev === target) {
+  if (prev === target || _REDUCED_MOTION_MQ?.matches) {
     el.textContent = String(target);
     return;
   }
@@ -324,15 +328,70 @@ function escapeHtml(s) {
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+const SVG_WARN_ICO =
+  '<svg class="banner-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 2.4L16 14.8H2L9 2.4z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M9 7v3.6M9 12.8h.01" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
+const SVG_INFO_ICO =
+  '<svg class="banner-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true"><circle cx="9" cy="9" r="6.8" stroke="currentColor" stroke-width="1.5"/><path d="M9 8.2v4.1M9 5.6h.01" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
+
+let _projReqSeq = 0;
+let _entriesReqSeq = 0;
+let _glossaryReqSeq = 0;
+
+const _SYS_LIGHT_MQ =
+  typeof window !== "undefined" && window.matchMedia
+    ? window.matchMedia("(prefers-color-scheme: light)")
+    : null;
+
+function _effectiveThemeIsLight(theme) {
+  if (theme === "light") return true;
+  if (theme === "dark") return false;
+  return Boolean(_SYS_LIGHT_MQ?.matches);
 }
 
 function applyTheme(theme) {
-  const t = theme === "light" ? "light" : "dark";
+  const t = theme === "light" || theme === "system" ? theme : "dark";
   document.documentElement.setAttribute("data-theme", t);
-  $("#icon-sun").hidden = t === "dark";
-  $("#icon-moon").hidden = t === "light";
+  const isLight = _effectiveThemeIsLight(t);
+  $("#icon-sun").hidden = !isLight;
+  $("#icon-moon").hidden = isLight;
   $$("#seg-theme button").forEach((b) => b.classList.toggle("active", b.dataset.val === t));
+}
+
+if (_SYS_LIGHT_MQ?.addEventListener) {
+  _SYS_LIGHT_MQ.addEventListener("change", () => {
+    if (document.documentElement.getAttribute("data-theme") === "system") {
+      applyTheme("system");
+    }
+  });
+}
+
+const _savedTimers = new WeakMap();
+function flashInlineSaved(rowKey) {
+  const el = document.querySelector(`[data-setting-row="${rowKey}"] .inline-saved`);
+  if (!el) return;
+  el.classList.add("visible");
+  const prev = _savedTimers.get(el);
+  if (prev) clearTimeout(prev);
+  _savedTimers.set(
+    el,
+    setTimeout(() => {
+      el.classList.remove("visible");
+    }, 1600)
+  );
+}
+
+function showReloadBanner(show, text = "") {
+  const bar = $("#settings-reload-bar");
+  if (!bar) return;
+  bar.hidden = !show;
+  if (show && text) {
+    const lbl = $("#settings-reload-text");
+    if (lbl) lbl.textContent = text;
+  }
 }
 
 /* ── Navigation ────────────────────────────────────────────────────── */
@@ -424,23 +483,30 @@ function renderProjectSelector() {
 }
 
 async function selectProject(projectId) {
-  const [data, recent] = await Promise.all([
-    api(`/api/projects/${projectId}`),
-    api(`/api/projects/${projectId}/entries?limit=12`),
-  ]);
-  state.project = data.project;
-  state.stats = data.stats;
-  state.context = data.context;
-  state.exclusions = data.exclusions || { source_patterns: [], output_patterns: [] };
-  state.liveFeed = recent.entries || [];
-  state.editor.offset = 0;
-  state.editor.selected.clear();
-  state.glossaryImpact = null;
-  renderGlossaryImpactBanner();
-  renderExclusionBadge();
-  renderProjectSelector();
-  renderWorkbench();
-  switchTab(state.tab);
+  const reqSeq = ++_projReqSeq;
+  try {
+    const [data, recent] = await Promise.all([
+      api(`/api/projects/${encodeURIComponent(projectId)}`),
+      api(`/api/projects/${encodeURIComponent(projectId)}/entries?limit=12`),
+    ]);
+    if (reqSeq !== _projReqSeq) return;
+    state.project = data.project;
+    state.stats = data.stats;
+    state.context = data.context;
+    state.exclusions = data.exclusions || { source_patterns: [], output_patterns: [] };
+    state.liveFeed = recent.entries || [];
+    state.editor.offset = 0;
+    state.editor.selected.clear();
+    state.glossaryImpact = null;
+    renderGlossaryImpactBanner();
+    renderExclusionBadge();
+    renderProjectSelector();
+    renderWorkbench();
+    switchTab(state.tab);
+  } catch (err) {
+    if (reqSeq !== _projReqSeq) return;
+    toast(err.message, "err");
+  }
 }
 
 function renderExclusionBadge() {
@@ -498,9 +564,9 @@ function renderWorkbench() {
   const protWarn = $("#wb-protection-warn");
   if (protWarn) {
     const warnLines = [];
-    if (p.protection_warning) warnLines.push(`⚠ ${p.protection_warning}`);
+    if (p.protection_warning) warnLines.push(p.protection_warning);
     for (const iss of severeIssues.slice(0, 2)) {
-      warnLines.push(`⚠ ${iss.title}：${iss.detail}`);
+      warnLines.push(`${iss.title}：${iss.detail}`);
     }
     const REPAIRABLE_CODES = new Set([
       "font_bundle_load_failed",
@@ -511,7 +577,7 @@ function renderWorkbench() {
     ]);
     const canRepair = isUnity && severeIssues.some((i) => REPAIRABLE_CODES.has(i.code));
     if (warnLines.length) {
-      protWarn.innerHTML = `<span class="banner-text">${escapeHtml(warnLines.join(" ｜ "))}</span>`
+      protWarn.innerHTML = `<span class="banner-text">${SVG_WARN_ICO}${escapeHtml(warnLines.join(" ｜ "))}</span>`
         + (canRepair ? `<button type="button" class="btn btn-sm banner-fix-btn" id="btn-repair-hook">一键修复字体与插件</button>` : "");
       protWarn.hidden = false;
       const fixBtn = $("#btn-repair-hook");
@@ -545,11 +611,12 @@ function renderWorkbench() {
       dynHint.hidden = true;
     } else if (infoIssues.length) {
       const iss = infoIssues[0];
-      dynHint.textContent = `💡 ${iss.title}：${iss.detail}`;
+      dynHint.innerHTML = `<span class="banner-text">${SVG_INFO_ICO}${escapeHtml(`${iss.title}：${iss.detail}`)}</span>`;
       dynHint.hidden = false;
     } else if (st.total < 25 && st.live === 0) {
-      dynHint.textContent =
-        "💡 提示：该游戏采用动态加载剧情或外置剧本，安全预扫描仅提取界面文本。启动游戏游玩时，画面中出现的对白将自动实时拦截翻译（首次约 0.3 秒，之后永久离线秒出）。";
+      dynHint.innerHTML = `<span class="banner-text">${SVG_INFO_ICO}${escapeHtml(
+        "提示：该游戏采用动态加载剧情或外置剧本，只读预扫描仅提取静态界面文本。启动游戏后，画面中出现的对白会自动实时翻译并缓存。"
+      )}</span>`;
       dynHint.hidden = false;
     } else {
       dynHint.hidden = true;
@@ -623,12 +690,13 @@ function renderLiveFeed() {
     .slice(0, 12)
     .map((item) => {
       const isNew = state.freshEntryIds.has(item.id);
+      const stLabel = STATUS_LABELS[item.status] || item.status || "";
       return `
-        <div class="feed-row ${isNew ? "is-new" : ""}" data-orig="${escapeHtml(item.original)}">
+        <div class="feed-row ${isNew ? "is-new" : ""}" tabindex="0" role="button" data-orig="${escapeHtml(item.original)}">
           <span class="feed-orig">${escapeHtml(item.original)}</span>
           <span class="feed-tr">${escapeHtml(item.translation || "（等待译文）")}</span>
           <span class="badge ${item.source === "xuat_live" ? "live" : "static"}">${item.source === "xuat_live" ? "实时" : "静态"}</span>
-          <span class="badge ${escapeHtml(item.status)}">${STATUS_LABELS[item.status] || item.status}</span>
+          <span class="badge ${escapeHtml(item.status)}">${escapeHtml(stLabel)}</span>
         </div>
       `;
     })
@@ -638,19 +706,27 @@ function renderLiveFeed() {
     setTimeout(() => state.freshEntryIds.clear(), 1200);
   }
 
+  const openFeedRow = (row) => {
+    sfx.tap();
+    state.editor.search = row.dataset.orig || "";
+    state.editor.source = "all";
+    state.editor.status = "all";
+    state.editor.extraFilter = "";
+    state.editor.offset = 0;
+    $("#editor-search").value = state.editor.search;
+    $$("#editor-sources button").forEach((b) => b.classList.toggle("active", b.dataset.source === "all"));
+    $$("#editor-filters .pill").forEach((b) => b.classList.toggle("active", b.dataset.status === "all"));
+    $$("#editor-extra-filters .pill").forEach((b) => b.classList.toggle("active", b.dataset.extra === ""));
+    switchTab("editor");
+  };
+
   $$(".feed-row").forEach((row) => {
-    row.addEventListener("click", () => {
-      sfx.tap();
-      state.editor.search = row.dataset.orig || "";
-      state.editor.source = "all";
-      state.editor.status = "all";
-      state.editor.extraFilter = "";
-      state.editor.offset = 0;
-      $("#editor-search").value = state.editor.search;
-      $$("#editor-sources button").forEach((b) => b.classList.toggle("active", b.dataset.source === "all"));
-      $$("#editor-filters .pill").forEach((b) => b.classList.toggle("active", b.dataset.status === "all"));
-      $$("#editor-extra-filters .pill").forEach((b) => b.classList.toggle("active", b.dataset.extra === ""));
-      switchTab("editor");
+    row.addEventListener("click", () => openFeedRow(row));
+    row.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        openFeedRow(row);
+      }
     });
   });
 }
@@ -675,21 +751,31 @@ function renderRuntime() {
   $("#engine-sub").textContent = tr.mode === "api" ? tr.label : (tr.backend ? `${tr.backend} 加速` : "点击预热或设置");
 
   $("#card-tr-name").textContent = tr.label || "未检测到翻译模型";
+  const trState = tr.state || "idle";
+  const trText = { ready: "运行中", starting: "启动中…", idle: "未启动", missing: "缺失", unconfigured: "未配置" }[trState] || trState;
   const trBadge = $("#card-tr-state");
-  trBadge.textContent = { ready: "运行中", starting: "启动中…", idle: "未启动", missing: "缺失" }[tr.state] || tr.state;
-  trBadge.className = `badge ${tr.state || ""}`;
+  trBadge.textContent = trText;
+  trBadge.className = `status-text ${trState}`;
+  const trDot = $("#card-tr-dot");
+  if (trDot) trDot.className = `status-dot ${trState}`;
 
   $("#card-rs-name").textContent = rs.label || "未检测到推理模型";
+  const rsState = rs.state || "idle";
+  const rsText = { ready: "运行中", starting: "启动中…", idle: "按需待命", missing: "缺失", unconfigured: "未配置" }[rsState] || rsState;
   const rsBadge = $("#card-rs-state");
-  rsBadge.textContent = { ready: "运行中", starting: "启动中…", idle: "按需待命", missing: "缺失" }[rs.state] || rs.state;
-  rsBadge.className = `badge ${rs.state || ""}`;
+  rsBadge.textContent = rsText;
+  rsBadge.className = `status-text ${rsState}`;
+  const rsDot = $("#card-rs-dot");
+  if (rsDot) rsDot.className = `status-dot ${rsState}`;
 
   if (rt.gpu_name) {
-    $("#set-gpu-hint").textContent = `已识别显卡：${rt.gpu_name}（支持 CUDA / Vulkan 自动加速与 CPU 回退）`;
+    $("#set-gpu-hint").textContent = `已识别显卡：${rt.gpu_name}（支持 CUDA / Vulkan，自动回退 CPU）`;
   }
 }
 
 let taskPollTimer = null;
+let taskPollInFlight = false;
+let sseConnected = false;
 let doneHideTimer = null;
 let liveSyncTimer = null;
 let liveSyncInFlight = false;
@@ -727,7 +813,10 @@ function scheduleLiveSync({ immediate = false } = {}) {
       state.context = data.context;
       state.liveFeed = recent.entries || [];
       renderWorkbench();
-      if (state.tab === "editor" && !document.querySelector(".entry-textarea.dirty")) {
+      const editingNow =
+        Boolean(document.querySelector(".entry-textarea.dirty")) ||
+        Boolean(document.activeElement && document.activeElement.closest("#editor-list"));
+      if (state.tab === "editor" && !editingNow) {
         await loadEntries({ skipWorkbench: true });
       }
     } catch {
@@ -771,6 +860,8 @@ function applyTaskState(nextTask, { fromHttpStart = false } = {}) {
   if (state.task.status === "running") {
     if (!taskPollTimer) {
       taskPollTimer = setInterval(async () => {
+        if (sseConnected || taskPollInFlight) return;
+        taskPollInFlight = true;
         try {
           const res = await api("/api/tasks/current");
           if (!res.task || res.task.status !== "running") {
@@ -788,6 +879,8 @@ function applyTaskState(nextTask, { fromHttpStart = false } = {}) {
           }
         } catch {
           // ignore transient poll errors
+        } finally {
+          taskPollInFlight = false;
         }
       }, 1500);
     }
@@ -795,6 +888,40 @@ function applyTaskState(nextTask, { fromHttpStart = false } = {}) {
     clearInterval(taskPollTimer);
     taskPollTimer = null;
   }
+}
+
+const AUTO_STEP_ORDER = ["scan", "context", "translate", "review", "deploy"];
+
+function detectAutoStep(msg = "") {
+  const m = String(msg || "");
+  if (m.includes("接入") || m.includes("插件") || m.includes("部署") || m.includes("字体")) return "deploy";
+  if (m.includes("审校")) return "review";
+  if (m.includes("翻译") || m.includes("批量")) return "translate";
+  if (m.includes("语境") || m.includes("背景")) return "context";
+  return "scan";
+}
+
+function renderTaskSteps(task) {
+  const stepsWrap = $("#gp-steps");
+  if (!stepsWrap) return;
+  const isAuto = Boolean(task && task.kind === "auto");
+  stepsWrap.hidden = !isAuto;
+  if (!isAuto) return;
+
+  const noReason = Boolean(state.settings?.disable_reasoning);
+  const doneAll = task.status === "completed";
+  const activeStep = doneAll ? "" : detectAutoStep(task.message);
+  const activeIdx = AUTO_STEP_ORDER.indexOf(activeStep);
+
+  stepsWrap.querySelectorAll(".gp-step").forEach((el) => {
+    const key = el.dataset.step;
+    const skipped = noReason && (key === "context" || key === "review");
+    el.hidden = skipped;
+    if (skipped) return;
+    const idx = AUTO_STEP_ORDER.indexOf(key);
+    el.classList.toggle("is-done", doneAll || (activeIdx >= 0 && idx < activeIdx));
+    el.classList.toggle("is-active", !doneAll && key === activeStep);
+  });
 }
 
 function renderTaskProgress({ showDoneBanner = false } = {}) {
@@ -819,16 +946,18 @@ function renderTaskProgress({ showDoneBanner = false } = {}) {
 
     $("#gp-stage").textContent = TASK_STAGE_LABELS[t.kind] || "处理中";
     $("#gp-text").textContent = t.message || "处理中…";
+    renderTaskSteps(t);
     if (t.total > 0) {
       fill.classList.remove("indeterminate");
       const pct = Math.max(2, Math.min(100, t.percent || 0));
-      fill.style.width = `${pct}%`;
+      fill.style.width = "";
+      fill.style.transform = `scaleX(${pct / 100})`;
       const speed = t.speed_per_min > 0 ? ` · ${t.speed_per_min} 条/分` : "";
       const eta = formatEta(t.total - t.current, t.speed_per_min);
       $("#gp-metrics").textContent = `${t.current} / ${t.total} (${pct}%)${speed}${eta}`;
     } else {
       fill.classList.add("indeterminate");
-      fill.style.width = "36%";
+      fill.style.transform = "";
       $("#gp-metrics").textContent = "准备中…";
     }
     return;
@@ -840,7 +969,9 @@ function renderTaskProgress({ showDoneBanner = false } = {}) {
     bar.classList.add("is-done");
     cancelBtn.hidden = true;
     fill.classList.remove("indeterminate");
-    fill.style.width = "100%";
+    fill.style.width = "";
+    fill.style.transform = "scaleX(1)";
+    renderTaskSteps(t);
     $("#gp-stage").textContent = "已完成";
     $("#gp-text").textContent = t.message || "处理完成";
     $("#gp-metrics").textContent = "100%";
@@ -857,6 +988,7 @@ function renderTaskProgress({ showDoneBanner = false } = {}) {
     bar.hidden = true;
     bar.classList.remove("is-done");
     fill.classList.remove("indeterminate");
+    renderTaskSteps(null);
   }
 }
 
@@ -875,9 +1007,10 @@ function buildEntryBadgesHtml(e) {
       ? `<span class="badge">已审校</span>`
       : "";
   const lockBadge = e.locked && e.status !== "skipped" ? `<span class="badge">已锁</span>` : "";
+  const stLabel = STATUS_LABELS[e.status] || e.status || "";
   return (
     srcBadge +
-    `<span class="badge ${escapeHtml(e.status)}">${STATUS_LABELS[e.status] || e.status}</span>` +
+    `<span class="badge ${escapeHtml(e.status)}">${escapeHtml(stLabel)}</span>` +
     revBadge +
     lockBadge
   );
@@ -901,6 +1034,8 @@ function updateBulkDock() {
 
 async function loadEntries({ skipWorkbench = false } = {}) {
   if (!state.project) return;
+  const reqSeq = ++_entriesReqSeq;
+  const pid = state.project.id;
   const q = new URLSearchParams({
     source: state.editor.source,
     status: state.editor.status,
@@ -909,17 +1044,24 @@ async function loadEntries({ skipWorkbench = false } = {}) {
     offset: String(state.editor.offset),
     limit: String(state.editor.limit),
   });
-  const data = await api(`/api/projects/${state.project.id}/entries?${q}`);
-  state.editor.entries = data.entries || [];
-  state.editor.total = data.total || 0;
-  state.stats = data.stats;
-  if (!skipWorkbench) renderWorkbench();
-  renderEditorList();
+  try {
+    const data = await api(`/api/projects/${pid}/entries?${q}`);
+    if (reqSeq !== _entriesReqSeq || !state.project || state.project.id !== pid) return;
+    state.editor.entries = data.entries || [];
+    state.editor.total = data.total || 0;
+    state.stats = data.stats;
+    if (!skipWorkbench) renderWorkbench();
+    renderEditorList();
+  } catch (err) {
+    if (reqSeq !== _entriesReqSeq) return;
+    toast(err.message, "err");
+  }
 }
 
 function renderEditorList() {
   const list = $("#editor-list");
   const entries = state.editor.entries;
+  const entryMap = new Map(entries.map((e) => [e.id, e]));
 
   if (!entries.length) {
     const emptyHint =
@@ -938,6 +1080,9 @@ function renderEditorList() {
         const isSkipped = e.status === "skipped";
         const isSel = state.editor.selected.has(e.id);
         const hasPrev = Boolean(!isSkipped && (e.prev_translation || "").trim() && e.prev_translation !== e.translation);
+        const prevDiffHtml = hasPrev
+          ? `<div class="entry-prev-diff" title="上一版译文">上版：${escapeHtml(e.prev_translation)}</div>`
+          : `<div class="entry-prev-diff" hidden></div>`;
         const skipToggleHtml = isSkipped
           ? `<button class="row-btn btn-unskip-row" title="恢复翻译此条">恢复</button>`
           : `<button class="row-btn btn-skip-row" title="标记为不翻译，游戏中保留原文">不翻</button>`;
@@ -954,13 +1099,16 @@ function renderEditorList() {
             </div>
             <div class="entry-tr-wrap">
               <textarea class="entry-textarea ${isSkipped ? "is-skipped" : ""}" rows="1" ${isSkipped ? "disabled" : ""} data-orig-val="${escapeHtml(taVal)}" placeholder="${taPlaceholder}">${escapeHtml(taVal)}</textarea>
+              ${prevDiffHtml}
               <div class="entry-badges">${buildEntryBadgesHtml(e)}</div>
             </div>
             <div class="entry-actions">
               ${isSkipped ? "" : `<button class="row-btn btn-save-row" title="保存并同步到游戏 (Ctrl+Enter)">保存</button>`}
               ${isSkipped ? "" : `<button class="row-btn btn-retrans-row" title="重新翻译">重译</button>`}
-              ${hasPrev ? `<button class="row-btn btn-undo-row" title="还原为：${escapeHtml(e.prev_translation)}">还原</button>` : ""}
+              ${isSkipped ? "" : `<button class="row-btn btn-undo-row" ${hasPrev ? "" : "hidden"} title="还原为：${escapeHtml(e.prev_translation || "")}">还原</button>`}
+              ${isSkipped ? "" : `<button class="row-btn btn-term-row" title="将本条或选定词加入术语表">术语</button>`}
               ${skipToggleHtml}
+              <button class="row-btn btn-excl-row" title="将原文加入本游戏排除规则">排除</button>
             </div>
           </div>
         `;
@@ -968,15 +1116,46 @@ function renderEditorList() {
       .join("");
   }
 
+  // Batched layout measurement to avoid N× forced reflow on 40–100 rows
+  const allTextareas = $$("#editor-list .entry-textarea");
+  allTextareas.forEach((ta) => {
+    ta.style.height = "auto";
+  });
+  const measuredHeights = allTextareas.map((ta) => Math.max(36, ta.scrollHeight));
+  allTextareas.forEach((ta, i) => {
+    ta.style.height = measuredHeights[i] + "px";
+  });
+
   $$(".entry-row").forEach((row) => {
     const id = Number(row.dataset.id);
+    const entryObj = entryMap.get(id);
     const chk = row.querySelector(".row-check");
     const ta = row.querySelector(".entry-textarea");
     const saveBtn = row.querySelector(".btn-save-row");
     const retransBtn = row.querySelector(".btn-retrans-row");
     const undoBtn = row.querySelector(".btn-undo-row");
+    const termBtn = row.querySelector(".btn-term-row");
     const skipBtn = row.querySelector(".btn-skip-row");
     const unskipBtn = row.querySelector(".btn-unskip-row");
+    const exclBtn = row.querySelector(".btn-excl-row");
+    const prevDiffEl = row.querySelector(".entry-prev-diff");
+
+    const syncPrevUI = (entry) => {
+      const hasPrev = Boolean(
+        entry &&
+        entry.status !== "skipped" &&
+        (entry.prev_translation || "").trim() &&
+        entry.prev_translation !== entry.translation
+      );
+      if (undoBtn) {
+        undoBtn.hidden = !hasPrev;
+        undoBtn.title = hasPrev ? `还原为：${entry.prev_translation}` : "";
+      }
+      if (prevDiffEl) {
+        prevDiffEl.hidden = !hasPrev;
+        prevDiffEl.textContent = hasPrev ? `上版：${entry.prev_translation}` : "";
+      }
+    };
 
     if (chk) {
       chk.addEventListener("change", () => {
@@ -996,11 +1175,11 @@ function renderEditorList() {
       ta.style.height = "auto";
       ta.style.height = Math.max(36, ta.scrollHeight) + "px";
     };
-    autoResize();
 
     let saveFlashTimer = null;
+    let saveInFlight = false;
     const saveEntry = async ({ force = false } = {}) => {
-      if (!saveBtn) return;
+      if (!saveBtn || saveInFlight) return;
       const val = ta.value;
       const dirty = val !== ta.dataset.origVal;
       if (!dirty && !force) return;
@@ -1008,6 +1187,7 @@ function renderEditorList() {
         ta.focus();
         return toast("请先输入译文", "err");
       }
+      saveInFlight = true;
       saveBtn.disabled = true;
       saveBtn.textContent = "保存中…";
       try {
@@ -1019,9 +1199,15 @@ function renderEditorList() {
         ta.classList.remove("dirty");
         saveBtn.classList.remove("save-active");
         state.stats = res.stats;
+        if (entryObj) Object.assign(entryObj, res.entry);
         renderWorkbench();
         const badges = row.querySelector(".entry-badges");
         badges.innerHTML = buildEntryBadgesHtml(res.entry);
+        syncPrevUI(res.entry);
+        row.classList.remove("just-saved");
+        void row.offsetWidth;
+        row.classList.add("just-saved");
+        setTimeout(() => row.classList.remove("just-saved"), 950);
         clearTimeout(saveFlashTimer);
         saveBtn.textContent = "已保存";
         saveFlashTimer = setTimeout(() => {
@@ -1033,6 +1219,7 @@ function renderEditorList() {
         saveBtn.textContent = "保存";
         toast(err.message, "err");
       } finally {
+        saveInFlight = false;
         saveBtn.disabled = false;
       }
     };
@@ -1076,9 +1263,12 @@ function renderEditorList() {
           });
           ta.value = res.entry.translation;
           ta.dataset.origVal = res.entry.translation;
+          ta.classList.remove("dirty");
           autoResize();
           state.stats = res.stats;
+          if (entryObj) Object.assign(entryObj, res.entry);
           row.querySelector(".entry-badges").innerHTML = buildEntryBadgesHtml(res.entry);
+          syncPrevUI(res.entry);
           renderWorkbench();
           if (res.ok) sfx.save();
           toast(res.ok ? "重译完成并同步" : `重译提醒：${res.note}`, res.ok ? "ok" : "err");
@@ -1105,6 +1295,41 @@ function renderEditorList() {
       });
     }
 
+    if (termBtn && entryObj) {
+      termBtn.addEventListener("click", async () => {
+        const origText = (entryObj.original || "").trim();
+        const trText = (ta.value || "").trim();
+        if (!origText) return;
+        // Short phrase with translation -> add directly; long sentence -> prefill Glossary tab so user trims exact term
+        if (origText.length <= 28 && trText && trText.length <= 28) {
+          try {
+            const res = await api(`/api/projects/${state.project.id}/glossary`, {
+              method: "POST",
+              body: { term: origText, translation: trText, category: "术语" },
+            });
+            sfx.save();
+            if ((res.impacted_count || 0) > 0) {
+              state.glossaryImpact = { term: origText, translation: trText, count: res.impacted_count };
+              toast(`已加入术语表（发现 ${res.impacted_count} 条旧译可在术语页一键同步）`);
+            } else {
+              toast(`已加入术语表：${origText} → ${trText}`);
+            }
+          } catch (err) {
+            toast(err.message, "err");
+          }
+        } else {
+          sfx.tap();
+          state.glossarySubtab = "project-glossary";
+          $$(".subtab").forEach((b) => b.classList.toggle("active", b.dataset.subtab === "project-glossary"));
+          switchTab("glossary");
+          $("#term-src").value = origText.slice(0, 60);
+          $("#term-dst").value = trText.slice(0, 60);
+          $("#term-src").focus();
+          toast("已带入术语表单，请截取需要固定的专名后添加");
+        }
+      });
+    }
+
     if (skipBtn) {
       skipBtn.addEventListener("click", async () => {
         try {
@@ -1127,6 +1352,57 @@ function renderEditorList() {
           sfx.tap();
           loadEntries();
           toast("已恢复该词条");
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      });
+    }
+
+    if (exclBtn && entryObj) {
+      exclBtn.addEventListener("click", async () => {
+        let line = (entryObj.original || "").trim();
+        if (!line) return;
+        if (line.length > 200) {
+          toast("该词条较长，请在排除规则窗口中输入要匹配的关键词");
+          $("#btn-open-exclusions")?.click();
+          return;
+        }
+        // Wrap multiline or prefix-sensitive literals (#, //, re:) as single-line exact regex so modal round-trip stays intact
+        if (/[\r\n]/.test(line) || /^(?:re:|#|\/\/)/i.test(line)) {
+          const escaped = line
+            .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+            .replace(/\r/g, "\\r")
+            .replace(/\n/g, "\\n");
+          line = `re:^${escaped}$`;
+        }
+        if (line.length > 256) {
+          toast("转义后规则超出长度上限，请在排除规则窗口中手动添加关键词", "err");
+          $("#btn-open-exclusions")?.click();
+          return;
+        }
+        const curSrc = Array.isArray(state.exclusions?.source_patterns)
+          ? [...state.exclusions.source_patterns]
+          : [];
+        const curOut = Array.isArray(state.exclusions?.output_patterns)
+          ? [...state.exclusions.output_patterns]
+          : [];
+        if (!curSrc.includes(line)) curSrc.push(line);
+        try {
+          const res = await api(`/api/projects/${state.project.id}/exclusions`, {
+            method: "PUT",
+            body: {
+              source_patterns: curSrc,
+              output_patterns: curOut,
+              apply_existing: true,
+            },
+          });
+          state.exclusions = res.rules || { source_patterns: curSrc, output_patterns: curOut };
+          if (res.stats) state.stats = res.stats;
+          renderExclusionBadge();
+          renderWorkbench();
+          loadEntries({ skipWorkbench: true });
+          sfx.tap();
+          toast("已加入原文排除规则并跳过");
         } catch (err) {
           toast(err.message, "err");
         }
@@ -1179,6 +1455,7 @@ async function refreshGlossaryCounts() {
 }
 
 async function loadGlossaryView() {
+  const reqSeq = ++_glossaryReqSeq;
   const sub = state.glossarySubtab;
   const isMem = sub === "global-memory";
   $("#panel-glossary").hidden = isMem;
@@ -1189,7 +1466,14 @@ async function loadGlossaryView() {
 
   if (isMem) {
     const q = encodeURIComponent($("#memory-search").value.trim());
-    const data = await api(`/api/memory?search=${q}`);
+    let data;
+    try {
+      data = await api(`/api/memory?search=${q}`);
+    } catch (err) {
+      if (reqSeq === _glossaryReqSeq) toast(err.message, "err");
+      return;
+    }
+    if (reqSeq !== _glossaryReqSeq) return;
     const list = $("#memory-list");
     if (!data.items.length) {
       list.innerHTML = `<div class="feed-empty">暂无跨游戏翻译记忆。确认或修改译文后会自动沉淀到这里。</div>`;
@@ -1198,11 +1482,11 @@ async function loadGlossaryView() {
     list.innerHTML = data.items
       .map(
         (m) => `
-        <div class="simple-row" data-mem-hash="${escapeHtml(m.src_hash)}">
+        <div class="simple-row" data-mem-hash="${escapeHtml(m.src_hash)}" data-mem-lang="${escapeHtml(m.target_lang || "")}">
           <span class="feed-orig" title="${escapeHtml(m.original)}">${escapeHtml(m.original)}</span>
           <input class="inline-edit-input mem-tr-input" value="${escapeHtml(m.translation)}" data-orig="${escapeHtml(m.translation)}" />
           <span class="badge">${m.source === "manual" ? "已修改" : "AI"}</span>
-          <button class="btn-icon-sm danger-hover" data-del-mem="${escapeHtml(m.src_hash)}">删除</button>
+          <button class="btn-icon-sm danger-hover" data-del-mem="${escapeHtml(m.src_hash)}" data-del-lang="${escapeHtml(m.target_lang || "")}">删除</button>
         </div>
       `
       )
@@ -1214,11 +1498,13 @@ async function loadGlossaryView() {
           inp.value = inp.dataset.orig;
           return;
         }
-        const hash = inp.closest(".simple-row").dataset.memHash;
+        const rowEl = inp.closest(".simple-row");
+        const hash = rowEl.dataset.memHash;
+        const target_lang = rowEl.dataset.memLang || undefined;
         try {
-          await api(`/api/memory/${hash}`, { method: "PATCH", body: { translation: val } });
+          await api(`/api/memory/${hash}`, { method: "PATCH", body: { translation: val, target_lang } });
           inp.dataset.orig = val;
-          const badge = inp.closest(".simple-row").querySelector(".badge");
+          const badge = rowEl.querySelector(".badge");
           if (badge) badge.textContent = "已修改";
           sfx.save();
           toast("翻译记忆已更新");
@@ -1237,9 +1523,14 @@ async function loadGlossaryView() {
     });
     $$("[data-del-mem]").forEach((b) =>
       b.addEventListener("click", async () => {
-        await api(`/api/memory/${b.dataset.delMem}`, { method: "DELETE" });
-        sfx.tap();
-        loadGlossaryView();
+        try {
+          const langQ = b.dataset.delLang ? `?target_lang=${encodeURIComponent(b.dataset.delLang)}` : "";
+          await api(`/api/memory/${encodeURIComponent(b.dataset.delMem)}${langQ}`, { method: "DELETE" });
+          sfx.tap();
+          loadGlossaryView();
+        } catch (err) {
+          toast(err.message, "err");
+        }
       })
     );
     return;
@@ -1251,7 +1542,14 @@ async function loadGlossaryView() {
   }
   const baseUrl = sub === "project-glossary" ? `/api/projects/${state.project.id}/glossary` : "/api/glossary";
   const q = encodeURIComponent($("#glossary-search").value.trim());
-  const data = await api(`${baseUrl}?search=${q}`);
+  let data;
+  try {
+    data = await api(`${baseUrl}?search=${q}`);
+  } catch (err) {
+    if (reqSeq === _glossaryReqSeq) toast(err.message, "err");
+    return;
+  }
+  if (reqSeq !== _glossaryReqSeq) return;
   const list = $("#glossary-list");
   if (!data.items.length) {
     list.innerHTML = `<div class="feed-empty">${q ? "未找到匹配的术语。" : "暂无术语。添加角色名或专有名词后，实时翻译与审校会自动保持精准一致。"}</div>`;
@@ -1324,9 +1622,13 @@ async function loadGlossaryView() {
 
   $$("[data-del-term]").forEach((b) =>
     b.addEventListener("click", async () => {
-      await api(`${baseUrl}/${b.dataset.delTerm}`, { method: "DELETE" });
-      sfx.tap();
-      loadGlossaryView();
+      try {
+        await api(`${baseUrl}/${encodeURIComponent(b.dataset.delTerm)}`, { method: "DELETE" });
+        sfx.tap();
+        loadGlossaryView();
+      } catch (err) {
+        toast(err.message, "err");
+      }
     })
   );
 }
@@ -1340,8 +1642,10 @@ function registerFontFaces(fonts) {
     styleEl.id = "ul10n-font-faces";
     document.head.appendChild(styleEl);
   }
+  const safeIdRe = /^[A-Za-z0-9_-]{1,64}$/;
+  const safeUrlRe = /^\/[A-Za-z0-9_./-]{1,200}$/;
   const rules = (fonts || [])
-    .filter((f) => f.has_preview && f.preview_url)
+    .filter((f) => f.has_preview && safeIdRe.test(String(f.id || "")) && safeUrlRe.test(String(f.preview_url || "")))
     .map(
       (f) =>
         `@font-face { font-family: "ul10n-font-${f.id}"; src: url("${f.preview_url}"); font-display: swap; }`
@@ -1350,15 +1654,15 @@ function registerFontFaces(fonts) {
 }
 
 function applyFontPreview(fontOpt) {
-  const stage = $("#font-preview-stage");
+  const line = $("#fp-sample-line");
   const cap = $("#font-preview-caption");
-  if (!stage || !fontOpt) return;
+  if (!fontOpt) return;
   const family = fontOpt.has_preview
     ? `"ul10n-font-${fontOpt.id}", "Microsoft YaHei", sans-serif`
     : `"Microsoft YaHei", sans-serif`;
-  stage.style.fontFamily = family;
+  if (line) line.style.fontFamily = family;
   if (cap) {
-    cap.textContent = `当前预览：${fontOpt.name}（${fontOpt.tag}）· 切换后自动同步到游戏`;
+    cap.textContent = `${fontOpt.name} · ${fontOpt.desc || fontOpt.tag}`;
   }
 }
 
@@ -1407,6 +1711,7 @@ function renderFontPicker() {
         return;
       }
       sfx.tap();
+      const prevFontId = state.settings?.font_id || activeId;
       if (state.settings) state.settings.font_id = fid;
       renderFontPicker();
       try {
@@ -1425,6 +1730,8 @@ function renderFontPicker() {
           toast(`游戏显示字体已切换为「${opt.name}」`);
         }
       } catch (err) {
+        if (state.settings) state.settings.font_id = prevFontId;
+        renderFontPicker();
         toast(err.message, "err");
       }
     });
@@ -1531,10 +1838,40 @@ async function saveSettingsFromUI({ silent = false } = {}) {
 
 /* ── SSE Live Stream ───────────────────────────────────────────────── */
 
+let _eventSource = null;
+let _sseReconnectTimer = null;
+let _sseReconnectDelay = 1200;
+
+function updateSsePill(connected, label = "重连中…") {
+  const pill = $("#sse-status-pill");
+  if (!pill) return;
+  pill.hidden = Boolean(connected);
+  if (!connected) {
+    const lbl = pill.querySelector(".sse-label");
+    if (lbl) lbl.textContent = label;
+  }
+}
+
 function connectEvents() {
+  if (_eventSource) {
+    try {
+      _eventSource.close();
+    } catch {
+      // ignore
+    }
+    _eventSource = null;
+  }
+  clearTimeout(_sseReconnectTimer);
+  _sseReconnectTimer = null;
+
   const es = new EventSource("/api/events");
+  _eventSource = es;
   let openedOnce = false;
+
   es.onopen = async () => {
+    sseConnected = true;
+    _sseReconnectDelay = 1200;
+    updateSsePill(true);
     if (!openedOnce) {
       openedOnce = true;
       return;
@@ -1547,6 +1884,22 @@ function connectEvents() {
       // ignore reconnect sync errors
     }
   };
+
+  es.onerror = () => {
+    sseConnected = false;
+    if (es.readyState === EventSource.CLOSED) {
+      updateSsePill(false, "已断开");
+      clearTimeout(_sseReconnectTimer);
+      const waitMs = _sseReconnectDelay;
+      _sseReconnectDelay = Math.min(15000, Math.round(_sseReconnectDelay * 1.7));
+      _sseReconnectTimer = setTimeout(() => {
+        if (_eventSource === es) connectEvents();
+      }, waitMs);
+    } else {
+      updateSsePill(false, "重连中…");
+    }
+  };
+
   es.onmessage = (ev) => {
     let msg;
     try {
@@ -1555,6 +1908,8 @@ function connectEvents() {
       return;
     }
     if (msg.type === "hello") {
+      sseConnected = true;
+      updateSsePill(true);
       state.runtime = msg.data.runtime;
       applyTaskState(msg.data.task);
       renderRuntime();
@@ -1598,13 +1953,107 @@ function connectEvents() {
   };
 }
 
+window.addEventListener("pagehide", () => {
+  clearTimeout(_sseReconnectTimer);
+  if (_eventSource) {
+    try {
+      _eventSource.close();
+    } catch {
+      // ignore
+    }
+    _eventSource = null;
+  }
+});
+
 /* ── Modals & Actions ──────────────────────────────────────────────── */
 
+let _modalPrevFocus = null;
+
 function openModal(id) {
-  $(`#${id}`).hidden = false;
+  const modal = $(`#${id}`);
+  if (!modal) return;
+  if (!_modalPrevFocus && document.activeElement instanceof HTMLElement) {
+    _modalPrevFocus = document.activeElement;
+  }
+  modal.hidden = false;
+  // Prioritize form controls over the top-right ✕ close button so Enter never dismisses the modal by accident
+  const firstInput =
+    modal.querySelector("input:not([type=hidden]):not(:disabled), textarea:not(:disabled), select:not(:disabled)") ||
+    modal.querySelector("button:not([data-close-modal]):not(:disabled)") ||
+    modal.querySelector("button:not(:disabled)");
+  if (firstInput instanceof HTMLElement) {
+    requestAnimationFrame(() => firstInput.focus());
+  }
 }
+
 function closeModal(id) {
-  $(`#${id}`).hidden = true;
+  const modal = $(`#${id}`);
+  if (modal) modal.hidden = true;
+  if (!document.querySelector(".modal-backdrop:not([hidden])") && _modalPrevFocus) {
+    const prev = _modalPrevFocus;
+    _modalPrevFocus = null;
+    if (prev.isConnected) prev.focus();
+  }
+}
+
+function closeAllModals() {
+  $$(".modal-backdrop").forEach((m) => (m.hidden = true));
+  if (_modalPrevFocus) {
+    const prev = _modalPrevFocus;
+    _modalPrevFocus = null;
+    if (prev.isConnected) prev.focus();
+  }
+}
+
+async function downloadFile(url, fallbackName, btn = null) {
+  const prevText = btn ? btn.textContent : "";
+  if (btn) btn.disabled = true;
+  try {
+    const resp = await fetch(url, {
+      headers: SESSION_TOKEN ? { "X-UL10n-Token": SESSION_TOKEN } : {},
+    });
+    if (!resp.ok) {
+      let msg = `导出失败 (${resp.status})`;
+      try {
+        const data = await resp.json();
+        if (data?.detail) msg = data.detail;
+      } catch {
+        // ignore non-json error body
+      }
+      throw new Error(msg);
+    }
+    const blob = await resp.blob();
+    let filename = fallbackName;
+    const disp = resp.headers.get("Content-Disposition") || "";
+    const utf8Match = /filename\*=UTF-8''([^;\n]+)/i.exec(disp);
+    const asciiMatch = /filename="([^"]+)"/i.exec(disp);
+    if (utf8Match) {
+      try {
+        filename = decodeURIComponent(utf8Match[1]);
+      } catch {
+        filename = fallbackName;
+      }
+    } else if (asciiMatch) {
+      filename = asciiMatch[1];
+    }
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(objUrl), 10000);
+    return true;
+  } catch (err) {
+    toast(err.message, "err");
+    return false;
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = prevText;
+    }
+  }
 }
 
 async function openGameDir(dirPath) {
@@ -1654,7 +2103,7 @@ function openCmdPalette() {
       },
     },
     { label: soundOn ? "关闭界面交互音效（静音）" : "开启界面交互音效", run: () => $("#btn-sound").click() },
-    { label: "切换黑曜暗夜 / 宣纸雅白外观", run: () => $("#btn-theme").click() },
+    { label: "切换深色 / 浅色外观", run: () => $("#btn-theme").click() },
   ];
   if (state.project) {
     const projActions = [
@@ -1684,25 +2133,68 @@ function openCmdPalette() {
     }
     actions.unshift(...projActions);
   }
+  let filtered = [];
+  let activeIdx = 0;
+
+  const updateActive = () => {
+    $$("#cmd-list .cmd-item").forEach((el, idx) => {
+      const on = idx === activeIdx;
+      el.classList.toggle("is-active", on);
+      if (on) el.scrollIntoView({ block: "nearest" });
+    });
+  };
+
+  const runSelected = (idx) => {
+    const item = filtered[idx];
+    if (!item) return;
+    sfx.tap();
+    closeModal("modal-cmd");
+    item.run();
+  };
+
   const render = (q = "") => {
     const low = q.trim().toLowerCase();
-    const list = actions.filter((a) => !low || a.label.toLowerCase().includes(low));
-    $("#cmd-list").innerHTML = list
-      .map((a, i) => `<button class="cmd-item" data-idx="${i}">${escapeHtml(a.label)}</button>`)
+    filtered = actions.filter((a) => !low || a.label.toLowerCase().includes(low));
+    activeIdx = 0;
+    if (!filtered.length) {
+      $("#cmd-list").innerHTML = `<div class="cmd-empty">未找到匹配的指令</div>`;
+      return;
+    }
+    $("#cmd-list").innerHTML = filtered
+      .map(
+        (a, i) =>
+          `<button type="button" class="cmd-item ${i === 0 ? "is-active" : ""}" data-idx="${i}">${escapeHtml(a.label)}</button>`
+      )
       .join("");
-    $$(".cmd-item").forEach((btn) =>
-      btn.addEventListener("click", () => {
-        sfx.tap();
-        closeModal("modal-cmd");
-        list[Number(btn.dataset.idx)].run();
-      })
-    );
+    $$("#cmd-list .cmd-item").forEach((btn) => {
+      btn.addEventListener("mouseenter", () => {
+        activeIdx = Number(btn.dataset.idx);
+        updateActive();
+      });
+      btn.addEventListener("click", () => runSelected(Number(btn.dataset.idx)));
+    });
   };
-  $("#cmd-input").value = "";
+  const cmdInput = $("#cmd-input");
+  cmdInput.value = "";
   render();
   openModal("modal-cmd");
-  $("#cmd-input").focus();
-  $("#cmd-input").oninput = (e) => render(e.target.value);
+  cmdInput.focus();
+  cmdInput.oninput = (e) => render(e.target.value);
+  cmdInput.onkeydown = (e) => {
+    if (!filtered.length) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      activeIdx = (activeIdx + 1) % filtered.length;
+      updateActive();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      activeIdx = (activeIdx - 1 + filtered.length) % filtered.length;
+      updateActive();
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      runSelected(activeIdx);
+    }
+  };
 }
 
 /* ── Event Bindings ────────────────────────────────────────────────── */
@@ -1727,8 +2219,29 @@ function bindEvents() {
     }
   });
 
+  // Clickable KPI stat cards -> jump straight to filtered Editor view
+  $$("[data-kpi-status]").forEach((card) => {
+    card.addEventListener("click", () => {
+      if (!state.project) return;
+      sfx.tap();
+      const stKey = card.dataset.kpiStatus || "all";
+      state.editor.status = stKey;
+      state.editor.source = "all";
+      state.editor.extraFilter = "";
+      state.editor.search = "";
+      state.editor.offset = 0;
+      const searchEl = $("#editor-search");
+      if (searchEl) searchEl.value = "";
+      $$("#editor-sources button").forEach((b) => b.classList.toggle("active", b.dataset.source === "all"));
+      $$("#editor-filters .pill").forEach((b) => b.classList.toggle("active", b.dataset.status === stKey));
+      $$("#editor-extra-filters .pill").forEach((b) => b.classList.toggle("active", b.dataset.extra === ""));
+      switchTab("editor");
+    });
+  });
+
   $("#wb-source-lang").addEventListener("change", async (e) => {
     if (!state.project) return;
+    const prevLang = state.project.source_lang || "auto";
     const source_lang = e.target.value;
     try {
       const res = await api(`/api/projects/${state.project.id}/source-lang`, {
@@ -1739,6 +2252,7 @@ function bindEvents() {
       sfx.save();
       toast(`已将游戏源语言设为「${SOURCE_LANG_LABELS[source_lang] || source_lang}」并同步插件配置`);
     } catch (err) {
+      e.target.value = prevLang;
       toast(err.message, "err");
     }
   });
@@ -1753,14 +2267,23 @@ function bindEvents() {
   $("#input-empty-path").addEventListener("keydown", (e) => {
     if (e.key === "Enter") openGameDir(e.target.value);
   });
+  $("#modal-path-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") openGameDir(e.target.value);
+  });
   $("#btn-modal-open-confirm").addEventListener("click", () => openGameDir($("#modal-path-input").value));
 
-  const setSoundEnabled = async (enabled) => {
+  const setSoundEnabled = async (enabled, { fromSettings = false } = {}) => {
     const next = Boolean(enabled);
     if (state.settings) state.settings.sound_effects = next;
     applySoundUI(next);
     if (next) sfx.toggle(true, { force: true });
-    await api("/api/settings", { method: "PUT", body: { sound_effects: next } }).catch(() => {});
+    try {
+      const res = await api("/api/settings", { method: "PUT", body: { sound_effects: next } });
+      state.settings = res.settings;
+      if (fromSettings) flashInlineSaved("sound_effects");
+    } catch (err) {
+      toast(err.message, "err");
+    }
   };
 
   $("#btn-sound").addEventListener("click", () => {
@@ -1769,7 +2292,7 @@ function bindEvents() {
   });
 
   $("#chk-sound-effects").addEventListener("change", (e) => {
-    setSoundEnabled(e.target.checked);
+    setSoundEnabled(e.target.checked, { fromSettings: true });
   });
 
   $("#btn-preview-sfx").addEventListener("click", () => {
@@ -1789,7 +2312,7 @@ function bindEvents() {
       state.runtime = res.runtime;
       renderRuntime();
       applyReasoningMode(res.settings.disable_reasoning);
-      toast(disabled ? "已关闭推理与审校，切换为直翻模式" : "已恢复游戏背景识别与审校功能");
+      flashInlineSaved("disable_reasoning");
     } catch (err) {
       e.target.checked = !disabled;
       applyReasoningMode(!disabled);
@@ -1801,7 +2324,29 @@ function bindEvents() {
     const enabled = Boolean(e.target.checked);
     sfx.toggle(enabled);
     if (state.settings) state.settings.auto_sync_xuat = enabled;
-    await api("/api/settings", { method: "PUT", body: { auto_sync_xuat: enabled } }).catch(() => {});
+    try {
+      const res = await api("/api/settings", { method: "PUT", body: { auto_sync_xuat: enabled } });
+      state.settings = res.settings;
+      flashInlineSaved("auto_sync_xuat");
+    } catch (err) {
+      e.target.checked = !enabled;
+      toast(err.message, "err");
+    }
+  });
+
+  $("#sel-overlay-hotkey")?.addEventListener("change", async (e) => {
+    const prev = state.settings?.overlay_hotkey || "Alt+L";
+    const hk = e.target.value;
+    sfx.tap();
+    try {
+      const res = await api("/api/settings", { method: "PUT", body: { overlay_hotkey: hk } });
+      state.settings = res.settings;
+      applyHotkeyLabels(res.settings.overlay_hotkey || hk);
+      flashInlineSaved("overlay_hotkey");
+    } catch (err) {
+      e.target.value = prev;
+      toast(err.message, "err");
+    }
   });
 
   $("#chk-overlay-show-original")?.addEventListener("change", async (e) => {
@@ -1811,41 +2356,51 @@ function bindEvents() {
     try {
       const res = await api("/api/settings", { method: "PUT", body: { overlay_show_original: enabled } });
       state.settings = res.settings;
-      toast(enabled ? "悬浮窗已开启显示原文" : "悬浮窗已切换为仅译文模式");
+      flashInlineSaved("overlay_show_original");
     } catch (err) {
+      e.target.checked = !enabled;
       toast(err.message, "err");
     }
   });
 
   $("#sel-cloud-concurrency")?.addEventListener("change", async (e) => {
+    const prev = state.settings?.cloud_concurrency || 5;
     const val = Number(e.target.value) || 5;
     sfx.tap();
     try {
       const res = await api("/api/settings", { method: "PUT", body: { cloud_concurrency: val } });
       state.settings = res.settings;
       state.runtime = res.runtime;
-      toast(`云端 API 并发数已设为 ${res.settings.cloud_concurrency} 并立即生效`);
+      flashInlineSaved("cloud_concurrency");
     } catch (err) {
+      e.target.value = String(prev);
       toast(err.message, "err");
     }
   });
 
   $("#sel-local-concurrency")?.addEventListener("change", async (e) => {
+    const prev = state.settings?.local_concurrency || 2;
     const val = Number(e.target.value) || 2;
+    const wasRunning = ["ready", "starting"].includes(state.runtime?.roles?.translate?.state || "");
     sfx.tap();
     try {
       const res = await api("/api/settings", { method: "PUT", body: { local_concurrency: val } });
       state.settings = res.settings;
       state.runtime = res.runtime;
       renderRuntime();
-      toast(`本地模型并发数已设为 ${res.settings.local_concurrency}（下次翻译自动按新槽位启动）`);
+      flashInlineSaved("local_concurrency");
+      if (wasRunning) {
+        showReloadBanner(true, `本地并发槽位已改为 ${val}，旧进程已停止，点击立即重载生效`);
+      }
     } catch (err) {
+      e.target.value = String(prev);
       toast(err.message, "err");
     }
   });
 
   $("#btn-theme").addEventListener("click", async () => {
-    const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+    const cur = document.documentElement.getAttribute("data-theme") || "dark";
+    const next = _effectiveThemeIsLight(cur) ? "dark" : "light";
     applyTheme(next);
     sfx.toggle(next === "light");
     if (state.settings) {
@@ -1876,15 +2431,18 @@ function bindEvents() {
     }
   });
 
-  // Workbench "更多 ▾" popover
+  // Workbench "更多" popover
   const moreMenu = $("#wb-more-menu");
+  const moreBtn = $("#btn-wb-more");
   const closeMoreMenu = () => {
     if (moreMenu) moreMenu.hidden = true;
+    if (moreBtn) moreBtn.setAttribute("aria-expanded", "false");
   };
-  $("#btn-wb-more").addEventListener("click", (e) => {
+  moreBtn.addEventListener("click", (e) => {
     e.stopPropagation();
     sfx.tap();
     moreMenu.hidden = !moreMenu.hidden;
+    moreBtn.setAttribute("aria-expanded", String(!moreMenu.hidden));
   });
   moreMenu.addEventListener("click", (e) => {
     if (e.target.closest("button")) closeMoreMenu();
@@ -1910,6 +2468,7 @@ function bindEvents() {
 
   $("#wb-loader-select").addEventListener("change", async (e) => {
     if (!state.project) return;
+    const prevLoader = state.project.loader || "bepinex";
     const loader = e.target.value;
     try {
       toast(`正在切换为 ${loader === "melonloader" ? "MelonLoader" : "BepInEx 6"}…`);
@@ -1921,6 +2480,7 @@ function bindEvents() {
       sfx.save();
       toast("已切换加载器并完成接入");
     } catch (err) {
+      e.target.value = prevLoader;
       toast(err.message, "err");
     }
   });
@@ -1996,6 +2556,15 @@ function bindEvents() {
         state.stats = null;
         state.context = null;
         state.liveFeed = [];
+        state.exclusions = { source_patterns: [], output_patterns: [] };
+        state.glossaryImpact = null;
+        renderExclusionBadge();
+        renderGlossaryImpactBanner();
+        const badge = $("#nav-entry-badge");
+        if (badge) {
+          badge.hidden = true;
+          badge.textContent = "0";
+        }
         renderProjectSelector();
         switchTab("workbench");
       }
@@ -2026,32 +2595,30 @@ function bindEvents() {
   $("#btn-editor-export").addEventListener("click", openExport);
 
   $$("[data-export-fmt]").forEach((btn) => {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", async () => {
       if (!state.project) return;
       const fmt = btn.dataset.exportFmt;
       const scope = $("#export-scope")?.value || "done";
       const url = `/api/projects/${state.project.id}/export-text?fmt=${encodeURIComponent(fmt)}&scope=${encodeURIComponent(scope)}`;
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = "";
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      sfx.done();
-      toast(`已开始导出 ${fmt.toUpperCase()} 文件`);
+      const ok = await downloadFile(url, `${state.project.name}.${fmt}`, btn);
+      if (ok) {
+        sfx.done();
+        toast(`已导出 ${fmt.toUpperCase()} 文件`);
+      }
     });
   });
 
-  $("#btn-export-bundle").addEventListener("click", () => {
+  $("#btn-export-bundle").addEventListener("click", async (e) => {
     if (!state.project) return;
-    const a = document.createElement("a");
-    a.href = `/api/projects/${state.project.id}/export-bundle`;
-    a.download = "";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    sfx.done();
-    toast("已导出便携汉化工程包 (.ul10n.json)");
+    const ok = await downloadFile(
+      `/api/projects/${state.project.id}/export-bundle`,
+      `${state.project.name}.ul10n.json`,
+      e.currentTarget
+    );
+    if (ok) {
+      sfx.done();
+      toast("已导出便携汉化工程包 (.ul10n.json)");
+    }
   });
 
   $("#btn-import-bundle").addEventListener("click", () => {
@@ -2081,16 +2648,19 @@ function bindEvents() {
     }
   });
 
-  $("#btn-export-patch").addEventListener("click", () => {
+  $("#btn-export-patch").addEventListener("click", async (e) => {
     if (!state.project) return;
-    const a = document.createElement("a");
-    a.href = `/api/projects/${state.project.id}/export-patch`;
-    a.download = "";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    sfx.done();
+    const btn = e.currentTarget;
     toast("正在打包独立离线中文补丁 (.zip)…");
+    const ok = await downloadFile(
+      `/api/projects/${state.project.id}/export-patch`,
+      `${state.project.name}_CN_Patch.zip`,
+      btn
+    );
+    if (ok) {
+      sfx.done();
+      toast("独立离线中文补丁 (.zip) 打包完成");
+    }
   });
 
   // Content Exclusion Rules modal
@@ -2331,12 +2901,16 @@ function bindEvents() {
       terms: splitList($("#ctx-terms").value),
       notes: splitList($("#ctx-notes").value),
     };
-    const res = await api(`/api/projects/${state.project.id}/context`, { method: "PUT", body });
-    state.context = res.context;
-    renderContextCard();
-    closeModal("modal-context");
-    sfx.save();
-    toast("游戏语境已保存");
+    try {
+      const res = await api(`/api/projects/${state.project.id}/context`, { method: "PUT", body });
+      state.context = res.context;
+      renderContextCard();
+      closeModal("modal-context");
+      sfx.save();
+      toast("游戏语境已保存");
+    } catch (err) {
+      toast(err.message, "err");
+    }
   });
 
   // Editor filters, search, multi-select bulk dock & page jump
@@ -2389,14 +2963,26 @@ function bindEvents() {
       if (on) state.editor.selected.add(entry.id);
       else state.editor.selected.delete(entry.id);
     }
+    $$("#editor-list .entry-row").forEach((row) => {
+      const id = Number(row.dataset.id);
+      const sel = state.editor.selected.has(id);
+      row.classList.toggle("is-selected", sel);
+      const chk = row.querySelector(".row-check");
+      if (chk) chk.checked = sel;
+    });
     sfx.tap();
-    renderEditorList();
+    updateBulkDock();
   });
 
   $("#btn-bulk-clear").addEventListener("click", () => {
     state.editor.selected.clear();
+    $$("#editor-list .entry-row").forEach((row) => {
+      row.classList.remove("is-selected");
+      const chk = row.querySelector(".row-check");
+      if (chk) chk.checked = false;
+    });
     sfx.tap();
-    renderEditorList();
+    updateBulkDock();
   });
 
   $$("[data-bulk-act]").forEach((btn) => {
@@ -2533,6 +3119,7 @@ function bindEvents() {
     const content = $("#glossary-import-text").value;
     if (!content.trim()) return toast("请输入要导入的术语内容", "err");
     const isProj = state.glossarySubtab === "project-glossary";
+    if (isProj && !state.project) return toast("请先打开一个游戏项目", "err");
     const url = isProj ? `/api/projects/${state.project.id}/glossary/import` : "/api/glossary/import";
     try {
       const res = await api(url, { method: "POST", body: { content } });
@@ -2623,20 +3210,169 @@ function bindEvents() {
   bindFetchModels("#btn-fetch-rs-models", "reason", "#api-rs-url", "#api-rs-key", "#api-rs-model-list", "#api-rs-model");
 
   $$(".segmented").forEach((seg) => {
-    seg.querySelectorAll("button").forEach((btn) => {
-      btn.addEventListener("click", () => {
+    const btns = Array.from(seg.querySelectorAll("button"));
+    btns.forEach((btn, idx) => {
+      btn.addEventListener("keydown", (ev) => {
+        if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") {
+          ev.preventDefault();
+          const nextIdx = (idx + (ev.key === "ArrowRight" ? 1 : -1) + btns.length) % btns.length;
+          btns[nextIdx].focus();
+          btns[nextIdx].click();
+        }
+      });
+      btn.addEventListener("click", async () => {
+        const val = btn.dataset.val;
+        const prevBtn = seg.querySelector("button.active");
+        const prevVal = prevBtn?.dataset.val;
         sfx.tap();
-        seg.querySelectorAll("button").forEach((b) => b.classList.remove("active"));
+        btns.forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
+
         if (seg.id === "seg-mode") {
-          const isLocal = btn.dataset.val === "local";
+          const isLocal = val === "local";
           $("#settings-local-panel").hidden = !isLocal;
           $("#settings-api-panel").hidden = isLocal;
+          if (val !== prevVal) {
+            try {
+              const res = await api("/api/settings", {
+                method: "PUT",
+                body: {
+                  translate_role: { ...(state.settings?.translate_role || {}), mode: val },
+                  reason_role: { ...(state.settings?.reason_role || {}), mode: val },
+                },
+              });
+              state.settings = res.settings;
+              state.runtime = res.runtime;
+              renderRuntime();
+              showReloadBanner(false);
+              flashInlineSaved("mode");
+            } catch (err) {
+              toast(err.message, "err");
+            }
+          }
+        } else if (seg.id === "seg-hardware") {
+          if (val !== prevVal) {
+            const wasRunning = ["ready", "starting"].includes(state.runtime?.roles?.translate?.state || "");
+            try {
+              const res = await api("/api/settings", { method: "PUT", body: { hardware_mode: val } });
+              state.settings = res.settings;
+              state.runtime = res.runtime;
+              renderRuntime();
+              flashInlineSaved("hardware_mode");
+              if (wasRunning) {
+                showReloadBanner(true, "硬件加速模式已更改，旧进程已停止，点击立即重载生效");
+              }
+            } catch (err) {
+              toast(err.message, "err");
+            }
+          }
+        } else if (seg.id === "seg-quote-style") {
+          if (val !== prevVal) {
+            try {
+              const res = await api("/api/settings", { method: "PUT", body: { quote_style: val } });
+              state.settings = res.settings;
+              flashInlineSaved("quote_style");
+            } catch (err) {
+              toast(err.message, "err");
+            }
+          }
+        } else if (seg.id === "seg-theme") {
+          applyTheme(val);
+          if (val !== prevVal) {
+            try {
+              const res = await api("/api/settings", { method: "PUT", body: { theme: val } });
+              state.settings = res.settings;
+              flashInlineSaved("theme");
+            } catch (err) {
+              toast(err.message, "err");
+            }
+          }
         }
-        if (seg.id === "seg-theme") applyTheme(btn.dataset.val);
       });
     });
   });
+
+  // Settings category anchor navigation (click + ArrowUp/ArrowDown keyboard support)
+  const settingsAnchors = $$("#settings-anchor-list .settings-anchor");
+  const activateAnchor = (anchorBtn, { scroll = true } = {}) => {
+    settingsAnchors.forEach((a) => {
+      const on = a === anchorBtn;
+      a.classList.toggle("active", on);
+      a.setAttribute("aria-selected", String(on));
+    });
+    if (scroll) {
+      const target = $(`#${anchorBtn.dataset.anchor}`);
+      if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  };
+  settingsAnchors.forEach((btn, idx) => {
+    btn.addEventListener("click", () => {
+      sfx.tap();
+      activateAnchor(btn, { scroll: true });
+    });
+    btn.addEventListener("keydown", (ev) => {
+      if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+        ev.preventDefault();
+        const nextIdx = (idx + (ev.key === "ArrowDown" ? 1 : -1) + settingsAnchors.length) % settingsAnchors.length;
+        settingsAnchors[nextIdx].focus();
+        activateAnchor(settingsAnchors[nextIdx], { scroll: true });
+      }
+    });
+  });
+
+  // Inline reload button for pipeline changes affecting running local models
+  $("#btn-reload-runtime")?.addEventListener("click", async () => {
+    const btn = $("#btn-reload-runtime");
+    btn.disabled = true;
+    btn.textContent = "重载中…";
+    try {
+      await api("/api/runtime/stop", { method: "POST", body: { role: "translate" } });
+      const res = await api("/api/runtime/start", { method: "POST", body: { role: "translate" } });
+      state.runtime = res.runtime;
+      renderRuntime();
+      showReloadBanner(false);
+      sfx.done();
+      toast("本地翻译模型已按新配置重载就绪");
+    } catch (err) {
+      toast(err.message, "err");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "立即重载";
+    }
+  });
+
+  // Restore Defaults (preserves user's cloud API credentials)
+  const resetSettingsDefaults = async () => {
+    if (!confirm("将偏好、外观、热键、硬件与并发设置恢复为默认值？（已填的云端 API 凭据将保留）")) return;
+    try {
+      const res = await api("/api/settings", {
+        method: "PUT",
+        body: {
+          theme: "dark",
+          hardware_mode: "auto",
+          quote_style: "auto",
+          overlay_hotkey: "Alt+L",
+          overlay_show_original: true,
+          sound_effects: true,
+          auto_sync_xuat: true,
+          disable_reasoning: false,
+          local_concurrency: 2,
+          cloud_concurrency: 5,
+          font_id: "notoserif",
+        },
+      });
+      state.settings = res.settings;
+      state.runtime = res.runtime;
+      showReloadBanner(false);
+      renderSettings();
+      sfx.save();
+      toast("已恢复默认设置");
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  };
+  $("#btn-reset-settings")?.addEventListener("click", resetSettingsDefaults);
+  $("#btn-reset-settings-mobile")?.addEventListener("click", resetSettingsDefaults);
 
   $("#btn-save-settings").addEventListener("click", saveSettingsFromUI);
 
@@ -2654,19 +3390,70 @@ function bindEvents() {
   });
 
   $("#btn-stop-tr").addEventListener("click", async () => {
-    const res = await api("/api/runtime/stop", { method: "POST", body: { role: "translate" } });
-    state.runtime = res.runtime;
-    renderRuntime();
-    sfx.tap();
-    toast("翻译引擎已停止");
+    try {
+      const res = await api("/api/runtime/stop", { method: "POST", body: { role: "translate" } });
+      state.runtime = res.runtime;
+      renderRuntime();
+      sfx.tap();
+      toast("翻译引擎已停止");
+    } catch (err) {
+      toast(err.message, "err");
+    }
   });
 
   $("#btn-stop-rs").addEventListener("click", async () => {
-    const res = await api("/api/runtime/stop", { method: "POST", body: { role: "reason" } });
-    state.runtime = res.runtime;
-    renderRuntime();
+    try {
+      const res = await api("/api/runtime/stop", { method: "POST", body: { role: "reason" } });
+      state.runtime = res.runtime;
+      renderRuntime();
+      sfx.tap();
+      toast("审校模型显存已释放");
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  // API key show/hide toggles
+  $$("[data-toggle-secret]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const inp = $(`#${btn.dataset.toggleSecret}`);
+      if (!inp) return;
+      const show = inp.type === "password";
+      inp.type = show ? "text" : "password";
+      btn.setAttribute("aria-pressed", String(show));
+      sfx.tap();
+    });
+  });
+
+  // Interactive Font Studio custom preview
+  const fpDefaultLine = $("#fp-sample-line")?.textContent || "";
+  $("#fp-custom-input")?.addEventListener("input", (e) => {
+    const line = $("#fp-sample-line");
+    if (!line) return;
+    const val = e.target.value.trim();
+    line.textContent = val || fpDefaultLine;
+  });
+
+  $("#btn-fp-use-game")?.addEventListener("click", async () => {
+    if (!state.project) return toast("请先打开一个游戏项目", "err");
+    const cjkRe = /[\u4e00-\u9fff]/;
+    const pool = (state.liveFeed || []).filter((x) => cjkRe.test(x.translation || "") && (x.translation || "").length >= 6);
+    let sample = pool.length ? pool[Math.floor(Math.random() * pool.length)].translation : "";
+    if (!sample) {
+      try {
+        const res = await api(`/api/projects/${state.project.id}/entries?status=translated&limit=15`);
+        const items = (res.entries || []).filter((x) => cjkRe.test(x.translation || ""));
+        if (items.length) sample = items[Math.floor(Math.random() * items.length)].translation;
+      } catch (err) {
+        return toast(err.message, "err");
+      }
+    }
+    if (!sample) return toast("当前游戏暂无已译中文句，可先输入自定义文字预览", "err");
+    const inp = $("#fp-custom-input");
+    const line = $("#fp-sample-line");
+    if (inp) inp.value = sample;
+    if (line) line.textContent = sample;
     sfx.tap();
-    toast("审校模型显存已释放");
   });
 
   $("#btn-test-tr-api").addEventListener("click", async () => {
@@ -2739,7 +3526,7 @@ function bindEvents() {
   );
   $$(".modal-backdrop").forEach((bd) => {
     bd.addEventListener("click", (e) => {
-      if (e.target === bd) bd.hidden = true;
+      if (e.target === bd) closeModal(bd.id);
     });
   });
 
@@ -2748,13 +3535,16 @@ function bindEvents() {
       e.preventDefault();
       openCmdPalette();
     } else if (e.key === "Escape") {
-      $$(".modal-backdrop").forEach((m) => (m.hidden = true));
+      closeAllModals();
       closeMoreMenu();
     } else if (
       e.key === "/" &&
       state.tab === "editor" &&
-      document.activeElement.tagName !== "INPUT" &&
-      document.activeElement.tagName !== "TEXTAREA"
+      !document.querySelector(".modal-backdrop:not([hidden])") &&
+      document.activeElement?.tagName !== "INPUT" &&
+      document.activeElement?.tagName !== "TEXTAREA" &&
+      document.activeElement?.tagName !== "SELECT" &&
+      !document.activeElement?.isContentEditable
     ) {
       e.preventDefault();
       $("#editor-search").focus();

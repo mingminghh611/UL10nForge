@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import re
 from typing import Any
 
 STATUS_PENDING = "pending"
@@ -91,9 +92,80 @@ class GlossaryItem:
         return asdict(self)
 
 
+_BACKREF_RE = re.compile(r"(?<!\\)\\[1-9]")
+
+
+def _ast_has_redos(nodes: Any, in_quantifier: bool = False, state: list[int] | None = None) -> bool:
+    """Walk Python regex AST (`re._parser`) to reject nested quantifiers, quantified alternations, backrefs, and polynomial repeat chains."""
+    try:
+        from re import _parser as sre_parse  # type: ignore[attr-defined]
+    except Exception:
+        import sre_parse  # type: ignore[no-redef]
+
+    if state is None:
+        state = [0]  # [total_large_or_unbounded_repeats]
+    repeat_ops = {sre_parse.MAX_REPEAT, sre_parse.MIN_REPEAT}
+    possessive_op = getattr(sre_parse, "POSSESSIVE_REPEAT", None)
+    if possessive_op is not None:
+        repeat_ops.add(possessive_op)
+    atomic_op = getattr(sre_parse, "ATOMIC_GROUP", None)
+
+    for op, av in nodes:
+        if op in (sre_parse.GROUPREF, sre_parse.GROUPREF_EXISTS):
+            return True
+        if op in repeat_ops:
+            min_r, max_r, sub = av
+            is_multi = (max_r == sre_parse.MAXREPEAT) or (max_r > 1)
+            if is_multi and in_quantifier:
+                return True
+            if max_r == sre_parse.MAXREPEAT or max_r > 10:
+                state[0] += 1
+                if state[0] >= 3:
+                    return True
+            if _ast_has_redos(sub, in_quantifier=(in_quantifier or is_multi), state=state):
+                return True
+        elif op == sre_parse.SUBPATTERN:
+            if _ast_has_redos(av[3], in_quantifier=in_quantifier, state=state):
+                return True
+        elif atomic_op is not None and op == atomic_op:
+            if _ast_has_redos(av, in_quantifier=in_quantifier, state=state):
+                return True
+        elif op == sre_parse.BRANCH:
+            if in_quantifier:
+                return True
+            for branch in av[1]:
+                if _ast_has_redos(branch, in_quantifier=in_quantifier, state=state):
+                    return True
+        elif op in (sre_parse.ASSERT, sre_parse.ASSERT_NOT):
+            if _ast_has_redos(av[1], in_quantifier=in_quantifier, state=state):
+                return True
+    return False
+
+
+def is_safe_regex_pattern(body: str) -> bool:
+    """Reject empty, overly long, invalid, or ReDoS-prone regexes via regex AST analysis."""
+    if not body or len(body) > 256:
+        return False
+    if _BACKREF_RE.search(body):
+        return False
+    try:
+        try:
+            from re import _parser as sre_parse  # type: ignore[attr-defined]
+        except Exception:
+            import sre_parse  # type: ignore[no-redef]
+        parsed = sre_parse.parse(body)
+        if _ast_has_redos(parsed):
+            return False
+        re.compile(body, re.IGNORECASE)
+    except Exception:
+        return False
+    return True
+
+
 def _normalize_pattern_lines(raw: Any) -> list[str]:
     items: list[str] = []
-    if isinstance(raw, str):
+    from_str = isinstance(raw, str)
+    if from_str:
         raw_list = raw.splitlines()
     elif isinstance(raw, (list, tuple)):
         raw_list = [str(x) for x in raw]
@@ -102,8 +174,13 @@ def _normalize_pattern_lines(raw: Any) -> list[str]:
     seen: set[str] = set()
     for line in raw_list:
         s = line.strip()
-        if not s or s.startswith("#") or s.startswith("//"):
+        if not s or len(s) > 260:
             continue
+        if from_str and (s.startswith("#") or s.startswith("//")):
+            continue
+        if s.lower().startswith("re:"):
+            if not is_safe_regex_pattern(s[3:].strip()):
+                continue
         key = s.casefold()
         if key not in seen:
             seen.add(key)
@@ -166,15 +243,18 @@ class GameContext:
                 return name or desc
             return str(x).strip()
 
+        def _as_list(val: Any) -> list[Any]:
+            return list(val) if isinstance(val, (list, tuple)) else []
+
         return cls(
             game_name=str(data.get("game_name", "") or "").strip(),
             genre=str(data.get("genre", "") or "").strip(),
             setting=str(data.get("setting", "") or "").strip(),
             summary=str(data.get("summary", "") or "").strip(),
             style=str(data.get("style", "") or "").strip(),
-            characters=[s for s in (_fmt_item(x) for x in (data.get("characters") or [])) if s][:12],
-            terms=[s for s in (_fmt_item(x) for x in (data.get("terms") or [])) if s][:16],
-            notes=[s for s in (_fmt_item(x) for x in (data.get("notes") or [])) if s][:6],
+            characters=[s for s in (_fmt_item(x) for x in _as_list(data.get("characters"))) if s][:12],
+            terms=[s for s in (_fmt_item(x) for x in _as_list(data.get("terms"))) if s][:16],
+            notes=[s for s in (_fmt_item(x) for x in _as_list(data.get("notes"))) if s][:6],
         )
 
 
@@ -195,8 +275,27 @@ class RoleEndpointConfig:
     def from_dict(cls, data: dict[str, Any] | None) -> RoleEndpointConfig:
         if not isinstance(data, dict):
             return cls()
-        fields = cls.__dataclass_fields__
-        return cls(**{k: v for k, v in data.items() if k in fields})
+        mode = str(data.get("mode", "local") or "local").strip().lower()
+        if mode not in ("local", "api"):
+            mode = "local"
+        try:
+            temp = float(data.get("temperature", 0.2))
+        except (TypeError, ValueError):
+            temp = 0.2
+        temp = max(0.0, min(2.0, temp))
+        try:
+            max_toks = int(data.get("max_tokens", 1024))
+        except (TypeError, ValueError):
+            max_toks = 1024
+        max_toks = max(64, min(32768, max_toks))
+        return cls(
+            mode=mode,
+            base_url=str(data.get("base_url", "") or "").strip(),
+            api_key=str(data.get("api_key", "") or "").strip(),
+            model=str(data.get("model", "") or "").strip(),
+            temperature=temp,
+            max_tokens=max_toks,
+        )
 
 
 CLOUD_CONCURRENCY_OPTIONS: tuple[int, ...] = (1, 3, 5, 10, 15, 20)
@@ -270,11 +369,23 @@ class AppSettings:
         quote_style = str(data.get("quote_style", "auto") or "auto").strip().lower()
         if quote_style not in ("auto", "corner", "curly"):
             quote_style = "auto"
+        theme = str(data.get("theme", "dark") or "dark").strip().lower()
+        if theme not in ("dark", "light", "system"):
+            theme = "dark"
+        hw = str(data.get("hardware_mode", "auto") or "auto").strip().lower()
+        if hw not in ("auto", "gpu", "cpu"):
+            hw = "auto"
+        try:
+            port = int(data.get("server_port", 18765) or 18765)
+        except (TypeError, ValueError):
+            port = 18765
+        if not (1024 <= port <= 65535):
+            port = 18765
         return cls(
-            theme=str(data.get("theme", "dark") or "dark"),
+            theme=theme,
             target_lang=str(data.get("target_lang", "zh-CN") or "zh-CN"),
-            hardware_mode=str(data.get("hardware_mode", "auto") or "auto"),
-            server_port=int(data.get("server_port", 18765) or 18765),
+            hardware_mode=hw,
+            server_port=port,
             auto_sync_xuat=bool(data.get("auto_sync_xuat", True)),
             disable_reasoning=bool(data.get("disable_reasoning", False)),
             sound_effects=bool(data.get("sound_effects", True)),

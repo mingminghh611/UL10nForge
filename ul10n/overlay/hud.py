@@ -13,6 +13,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes
 import queue
+import re
 import sys
 import threading
 import time
@@ -102,6 +103,7 @@ class InGameOverlayHUD:
         self._visible = False
         self._hotkey_registered = False
         self._started = False
+        self._recent_lock = threading.Lock()
         self._recent_live_ids: dict[int, float] = {}
 
     @property
@@ -178,7 +180,12 @@ class InGameOverlayHUD:
             ent = data.get("entry") or {}
             eid = ent.get("id")
             if eid is not None:
-                self._recent_live_ids[int(eid)] = time.monotonic()
+                now = time.monotonic()
+                with self._recent_lock:
+                    self._recent_live_ids[int(eid)] = now
+                    if len(self._recent_live_ids) > 256:
+                        cutoff = now - 60.0
+                        self._recent_live_ids = {k: v for k, v in self._recent_live_ids.items() if v >= cutoff}
             # Zero Tkinter queue churn while HUD is hidden during active gameplay
             if self._visible:
                 self._cmd_q.put(("refresh", None))
@@ -231,6 +238,7 @@ class InGameOverlayHUD:
             import tkinter as tk
             from tkinter import ttk
         except Exception:
+            self._started = False
             return
 
         # Refined Obsidian Jade studio palette matching UL10nForge WebUI
@@ -384,7 +392,7 @@ class InGameOverlayHUD:
         tab_frame = tk.Frame(toolbar, bg=bg)
         tab_frame.pack(side="left", padx=(0, 8))
         tab_btns: dict[str, tk.Button] = {}
-        for key, label in (("live", "实时"), ("all", "全部"), ("flagged", "待修")):
+        for key, label in (("live", "实时"), ("all", "全部"), ("attention", "待修")):
             b = tk.Button(
                 tab_frame,
                 text=label,
@@ -580,6 +588,9 @@ class InGameOverlayHUD:
             return "break"
 
         txt_orig.bind("<Key>", _readonly_orig_key)
+        txt_orig.bind("<<Paste>>", lambda _e: "break")
+        txt_orig.bind("<<Cut>>", lambda _e: "break")
+        txt_orig.bind("<Button-2>", lambda _e: "break")
 
         tr_head = tk.Frame(editor, bg=surface)
         tr_head.pack(fill="x")
@@ -593,22 +604,30 @@ class InGameOverlayHUD:
         lbl_tr_meta_compact = tk.Label(tr_head, text="", bg=surface, fg=muted, font=("Microsoft YaHei UI", 8))
         lbl_tr_meta_compact.pack(side="right")
 
-        txt_tr = tk.Text(
+        tr_box_wrap = tk.Frame(
             editor,
+            bg=bg,
+            highlightthickness=1,
+            highlightbackground=border,
+            highlightcolor=accent,
+        )
+        tr_box_wrap.pack(fill="x", pady=(3, 9))
+        txt_tr = tk.Text(
+            tr_box_wrap,
             height=3,
             bg=bg,
             fg=fg,
             insertbackground=fg,
             relief="flat",
             wrap="word",
-            highlightthickness=1,
-            highlightbackground=border,
-            highlightcolor=accent,
             font=("Microsoft YaHei UI", 9),
             padx=7,
             pady=5,
         )
-        txt_tr.pack(fill="x", pady=(3, 9))
+        tr_scroll = ttk.Scrollbar(tr_box_wrap, orient="vertical", command=txt_tr.yview)
+        txt_tr.configure(yscrollcommand=tr_scroll.set)
+        txt_tr.pack(side="left", fill="x", expand=True)
+        tr_scroll.pack(side="right", fill="y")
 
         foot = tk.Frame(editor, bg=surface)
         foot.pack(fill="x")
@@ -779,49 +798,62 @@ class InGameOverlayHUD:
                 offset=0,
                 limit=100,
             )
-            mode_lbl = {"live": "实时", "all": "全部", "flagged": "待修"}.get(flt, flt)
-            lbl_title.configure(text=f"{proj.name} · {mode_lbl} {total}")
+            mode_lbl = {"live": "实时", "all": "全部", "attention": "待修"}.get(flt, flt)
+            cap_note = f"（显示前 {len(entries)} 条）" if total > len(entries) else ""
+            lbl_title.configure(text=f"{proj.name} · {mode_lbl} {total}{cap_note}")
 
             now = time.monotonic()
+            with self._recent_lock:
+                recent_snap = dict(self._recent_live_ids)
+            is_dirty = _is_user_typing_dirty()
             prev_sel = ui_state["selected_id"] if keep_selection else None
             prev_top_id = ui_state["latest_top_id"]
-            tree.delete(*tree.get_children())
-            ui_state["entries"].clear()
-            for e in entries:
-                iid = str(e.id)
-                ui_state["entries"][iid] = e
-                ts = self._recent_live_ids.get(int(e.id), 0.0) if e.id is not None else 0.0
-                fresh_dot = "● " if (now - ts) <= 12.0 else ""
-                orig_flat = fresh_dot + e.original.replace("\n", " ↵ ")
-                tr_flat = (e.translation or "（待翻译）").replace("\n", " ↵ ")
-                tree.insert("", "end", iid=iid, values=(orig_flat, tr_flat))
+            ui_state["suppress_select"] = True
+            try:
+                tree.delete(*tree.get_children())
+                ui_state["entries"].clear()
+                for e in entries:
+                    iid = str(e.id)
+                    ui_state["entries"][iid] = e
+                    ts = recent_snap.get(int(e.id), 0.0) if e.id is not None else 0.0
+                    fresh_dot = "● " if (now - ts) <= 12.0 else ""
+                    orig_flat = fresh_dot + e.original.replace("\n", " ↵ ")
+                    tr_flat = (e.translation or "（待翻译）").replace("\n", " ↵ ")
+                    tree.insert("", "end", iid=iid, values=(orig_flat, tr_flat))
 
-            new_top_id = entries[0].id if entries else None
-            ui_state["latest_top_id"] = new_top_id
+                new_top_id = entries[0].id if entries else None
+                ui_state["latest_top_id"] = new_top_id
 
-            # Auto-follow latest live line when nothing is selected or a fresh line arrived while idle
-            should_auto_pick_top = (
-                bool(entries)
-                and not _is_user_typing_dirty()
-                and (
-                    prev_sel is None
-                    or str(prev_sel) not in ui_state["entries"]
-                    or (ui_state["follow_latest"] and new_top_id is not None and new_top_id != prev_top_id)
+                # Auto-follow latest live line when nothing is selected or a fresh line arrived while idle
+                should_auto_pick_top = (
+                    bool(entries)
+                    and not is_dirty
+                    and (
+                        prev_sel is None
+                        or str(prev_sel) not in ui_state["entries"]
+                        or (ui_state["follow_latest"] and new_top_id is not None and new_top_id != prev_top_id)
+                    )
                 )
-            )
-            if should_auto_pick_top:
-                top_iid = str(entries[0].id)
-                tree.selection_set(top_iid)
-                tree.see(top_iid)
-                _load_entry_into_editor(entries[0])
-            elif prev_sel and str(prev_sel) in ui_state["entries"]:
-                tree.selection_set(str(prev_sel))
-                if not _is_user_typing_dirty():
-                    _load_entry_into_editor(ui_state["entries"][str(prev_sel)])
+                if should_auto_pick_top:
+                    top_iid = str(entries[0].id)
+                    tree.selection_set(top_iid)
+                    tree.see(top_iid)
+                    _load_entry_into_editor(entries[0])
+                elif prev_sel and str(prev_sel) in ui_state["entries"]:
+                    tree.selection_set(str(prev_sel))
+                    if not is_dirty:
+                        _load_entry_into_editor(ui_state["entries"][str(prev_sel)])
+            finally:
+                # Delay clearing suppress_select until queued <<TreeviewSelect>> events settle
+                root.after_idle(lambda: ui_state.__setitem__("suppress_select", False))
 
         def _on_select(_ev=None) -> None:
+            if ui_state.get("suppress_select"):
+                return
             sel = tree.selection()
             if not sel:
+                return
+            if sel[0] == str(ui_state.get("selected_id")) and _is_user_typing_dirty():
                 return
             entry = ui_state["entries"].get(sel[0])
             if not entry:
@@ -857,14 +889,17 @@ class InGameOverlayHUD:
             if not src_t or not dst_t:
                 _set_status("请同时填写原文专名与固定译名", warn)
                 return "break"
-            item, impacted = self.services.add_project_glossary_term(pid, src_t, dst_t)
-            if item:
-                term_src_var.set("")
-                term_dst_var.set("")
-                extra = f"（发现 {impacted} 条旧译可在工作台一键同步）" if impacted > 0 else ""
-                _set_status(f"已存术语「{item.term} = {item.translation}」{extra}", accent)
-            else:
-                _set_status("存入术语失败", danger)
+            try:
+                item, impacted = self.services.add_project_glossary_term(pid, src_t, dst_t)
+                if item:
+                    term_src_var.set("")
+                    term_dst_var.set("")
+                    extra = f"（发现 {impacted} 条旧译可在工作台一键同步）" if impacted > 0 else ""
+                    _set_status(f"已存术语「{item.term} = {item.translation}」{extra}", accent)
+                else:
+                    _set_status("存入术语失败", danger)
+            except Exception as exc:
+                _set_status(f"存入术语失败：{exc}", danger)
             return "break"
 
         def _retranslate_current() -> None:
@@ -882,9 +917,9 @@ class InGameOverlayHUD:
             def _bg():
                 try:
                     updated, ok, note = self.services.retranslate_entry_now(pid, int(eid))
-                    self._cmd_q.put(("retrans_done", (updated, ok, note)))
+                    self._cmd_q.put(("retrans_done", (pid, int(eid), updated, ok, note)))
                 except Exception as exc:
-                    self._cmd_q.put(("retrans_done", (None, False, str(exc))))
+                    self._cmd_q.put(("retrans_done", (pid, int(eid), None, False, str(exc))))
 
             threading.Thread(target=_bg, daemon=True).start()
 
@@ -893,25 +928,31 @@ class InGameOverlayHUD:
             eid = ui_state.get("selected_id")
             if not pid or not eid:
                 return
-            updated = self.services.restore_entry_translation(pid, int(eid))
-            if updated:
-                _load_entry_into_editor(updated)
-                _set_status("已还原上一版译文并热同步", accent)
-                _refresh_list(keep_selection=True)
-            else:
-                _set_status("暂无可还原的历史译文", warn)
+            try:
+                updated = self.services.restore_entry_translation(pid, int(eid))
+                if updated:
+                    _load_entry_into_editor(updated)
+                    _set_status("已还原上一版译文并热同步", accent)
+                    _refresh_list(keep_selection=True)
+                else:
+                    _set_status("暂无可还原的历史译文", warn)
+            except Exception as exc:
+                _set_status(f"还原失败：{exc}", danger)
 
         def _skip_current() -> None:
             pid = ui_state.get("project_id")
             eid = ui_state.get("selected_id")
             if not pid or not eid:
                 return
-            updated = self.services.skip_entry(pid, int(eid))
-            if updated:
-                ui_state["selected_id"] = None
-                ui_state["loaded_tr"] = ""
-                _set_status("已设为不翻译，游戏中保留原文", muted)
-                _refresh_list(keep_selection=False)
+            try:
+                updated = self.services.skip_entry(pid, int(eid))
+                if updated:
+                    ui_state["selected_id"] = None
+                    ui_state["loaded_tr"] = ""
+                    _set_status("已设为不翻译，游戏中保留原文", muted)
+                    _refresh_list(keep_selection=False)
+            except Exception as exc:
+                _set_status(f"操作失败：{exc}", danger)
 
         def _switch_filter(flt: str) -> None:
             ui_state["filter"] = flt
@@ -986,6 +1027,12 @@ class InGameOverlayHUD:
 
             if not pattern:
                 _set_status("请先选择一条文本或框选要排除的片段", warn)
+                return
+            if "\n" in pattern or "\r" in pattern or pattern.startswith(("#", "//")) or pattern.lower().startswith("re:"):
+                esc = re.escape(pattern).replace("\r", r"\r").replace("\n", r"\n")
+                pattern = f"re:^{esc}$"
+            if len(pattern) > 256:
+                _set_status("该片段过长，请在原文框中划选较短关键词再排除", warn)
                 return
             try:
                 res = self.services.add_exclusion_pattern(pid, pattern, target=target, apply_existing=True)
@@ -1079,9 +1126,14 @@ class InGameOverlayHUD:
                 elif cmd == "retrans_done":
                     ui_state["busy"] = False
                     btn_retrans.configure(state="normal", text="重译")
-                    updated, ok, note = payload
+                    req_pid, req_eid, updated, ok, note = payload
                     if updated is not None:
-                        _load_entry_into_editor(updated)
+                        same_target = (
+                            ui_state.get("project_id") == req_pid
+                            and str(ui_state.get("selected_id")) == str(req_eid)
+                        )
+                        if same_target and not _is_user_typing_dirty():
+                            _load_entry_into_editor(updated)
                         _refresh_list(keep_selection=True)
                         _set_status("重译完成并已热同步到游戏" if ok else f"重译提示：{note}", accent if ok else warn)
                     else:

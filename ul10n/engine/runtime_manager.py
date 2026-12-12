@@ -206,7 +206,10 @@ class LlamaRuntimeManager:
         }
         self._servers: dict[str, ManagedServer] = {}
         self._starting: set[str] = set()
+        self._spawning_procs: dict[str, subprocess.Popen] = {}
+        self._role_gen: dict[str, int] = {"translate": 0, "reason": 0}
         self._client_pool: dict[tuple[str, str, str, str, str, bool, int], LLMClient] = {}
+        self._retired_clients: list[tuple[float, LLMClient]] = []
         self._job_handle = _create_kill_on_close_job()
         self._gpu_name, self._gpu_vendor = _detect_gpu_info()
         self._nvidia_gpu = self._gpu_name if self._gpu_vendor == "nvidia" else None
@@ -316,17 +319,19 @@ class LlamaRuntimeManager:
             # When using cloud API and reason endpoint is left blank (or shares URL with blank key),
             # seamlessly inherit from translate_role so review/context never fail with 401/empty URL.
             if rs.mode == "api" and tr.mode == "api":
-                if not rs.base_url or not rs.model:
-                    return tr
-                if not rs.api_key and rs.base_url.rstrip("/") == tr.base_url.rstrip("/") and tr.api_key:
-                    return RoleEndpointConfig(
-                        mode=rs.mode,
-                        base_url=rs.base_url,
-                        api_key=tr.api_key,
-                        model=rs.model,
-                        temperature=rs.temperature,
-                        max_tokens=rs.max_tokens,
-                    )
+                eff_url = (rs.base_url or "").strip() or (tr.base_url or "").strip()
+                eff_model = (rs.model or "").strip() or (tr.model or "").strip()
+                eff_key = (rs.api_key or "").strip()
+                if not eff_key and eff_url.rstrip("/").casefold() == (tr.base_url or "").strip().rstrip("/").casefold():
+                    eff_key = tr.api_key
+                return RoleEndpointConfig(
+                    mode="api",
+                    base_url=eff_url,
+                    api_key=eff_key,
+                    model=eff_model,
+                    temperature=rs.temperature,
+                    max_tokens=rs.max_tokens,
+                )
             return rs
         return settings.translate_role
 
@@ -362,8 +367,30 @@ class LlamaRuntimeManager:
             setattr(client, "_pooled", True)
             self._client_pool[key] = client
         for sc in stale_clients:
-            sc.close()
+            self._retire_client_later(sc)
         return client
+
+    def _retire_client_later(self, client: LLMClient) -> None:
+        """Defer closing evicted pooled httpx clients so in-flight live requests never crash mid-flight."""
+        with self._lock:
+            self._retired_clients.append((time.monotonic() + 60.0, client))
+
+    def _flush_retired_clients(self, force: bool = False) -> None:
+        now = time.monotonic()
+        to_close: list[LLMClient] = []
+        with self._lock:
+            kept: list[tuple[float, LLMClient]] = []
+            for due, cli in self._retired_clients:
+                if force or now >= due:
+                    to_close.append(cli)
+                else:
+                    kept.append((due, cli))
+            self._retired_clients = kept
+        for cli in to_close:
+            try:
+                cli.close()
+            except Exception:
+                pass
 
     def create_client_for_role(
         self,
@@ -447,13 +474,9 @@ class LlamaRuntimeManager:
                 else:
                     stale_clients = []
             for sc in stale_clients:
-                sc.close()
+                self._retire_client_later(sc)
             if stale_srv and stale_srv.alive:
-                stale_srv.process.terminate()
-                try:
-                    stale_srv.process.wait(timeout=6)
-                except subprocess.TimeoutExpired:
-                    stale_srv.process.kill()
+                self._terminate_proc_safely(stale_srv.process)
 
             with self._lock:
                 model_path = self.discover_model(role)
@@ -463,6 +486,7 @@ class LlamaRuntimeManager:
                 port = _pick_free_port(_ROLE_DEFAULT_PORTS.get(role, 18805))
                 api_key = secrets.token_urlsafe(18)
                 self._starting.add(role)
+                start_gen = self._role_gen.get(role, 0)
 
             self._emit_status()
             try:
@@ -475,10 +499,18 @@ class LlamaRuntimeManager:
                     port=port,
                     api_key=api_key,
                     parallel_slots=desired_slots,
+                    start_gen=start_gen,
                 )
+                aborted = False
                 with self._lock:
-                    self._servers[role] = srv
+                    if self._stop_reaper.is_set() or self._role_gen.get(role, 0) != start_gen:
+                        aborted = True
+                    else:
+                        self._servers[role] = srv
                     self._starting.discard(role)
+                if aborted:
+                    self._terminate_proc_safely(srv.process)
+                    raise RuntimeError(f"本地模型（{role}）启动已被取消。")
                 self._emit_status()
                 return srv
             except Exception:
@@ -486,6 +518,34 @@ class LlamaRuntimeManager:
                     self._starting.discard(role)
                 self._emit_status()
                 raise
+
+    @staticmethod
+    def _terminate_proc_safely(proc: subprocess.Popen) -> None:
+        if proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    @staticmethod
+    def _read_log_tail(log_path: Path, max_bytes: int = 4096, max_chars: int = 400) -> str:
+        try:
+            size = log_path.stat().st_size
+            with log_path.open("rb") as fh:
+                if size > max_bytes:
+                    fh.seek(size - max_bytes)
+                raw = fh.read()
+            return raw.decode("utf-8", errors="replace")[-max_chars:]
+        except OSError:
+            return ""
 
     def _spawn_and_wait(
         self,
@@ -498,9 +558,16 @@ class LlamaRuntimeManager:
         port: int,
         api_key: str,
         parallel_slots: int = 2,
+        start_gen: int = 0,
     ) -> ManagedServer:
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         log_path = self.logs_dir / f"llama-{role}.log"
+        # Rotate/truncate oversized logs (>5 MB) so disk & crash inspection never bloat
+        try:
+            if log_path.is_file() and log_path.stat().st_size > 5 * 1024 * 1024:
+                log_path.write_text("", encoding="utf-8")
+        except OSError:
+            pass
         cpu_count = os.cpu_count() or 4
         # Cap llama-server CPU threads to <=50% of host cores so 3D games always retain dedicated cores
         # with zero scheduler starvation ("走路卡顿" prevention).
@@ -551,42 +618,50 @@ class LlamaRuntimeManager:
             )
         # Child inherited the handle; parent handle is closed cleanly (zero FD leak)
         _assign_process_to_job(self._job_handle, proc)
+        with self._lock:
+            self._spawning_procs[role] = proc
 
         # Wait until /health returns 200
         deadline = time.monotonic() + 120.0
         health_url = f"http://127.0.0.1:{port}/health"
         headers = {"Authorization": f"Bearer {api_key}"}
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                tail = ""
+        try:
+            while time.monotonic() < deadline:
+                with self._lock:
+                    cancelled = self._stop_reaper.is_set() or self._role_gen.get(role, 0) != start_gen
+                if cancelled:
+                    self._terminate_proc_safely(proc)
+                    raise RuntimeError(f"本地模型（{role}）启动已被中断。")
+                if proc.poll() is not None:
+                    tail = self._read_log_tail(log_path)
+                    raise RuntimeError(f"本地模型启动退出（code={proc.returncode}）：{tail}")
                 try:
-                    tail = log_path.read_text(encoding="utf-8", errors="replace")[-400:]
-                except OSError:
+                    r = httpx.get(health_url, headers=headers, timeout=1.5, trust_env=False)
+                    if r.status_code == 200:
+                        return ManagedServer(
+                            role=role,
+                            model_path=model_path,
+                            backend=backend,
+                            port=port,
+                            api_key=api_key,
+                            process=proc,
+                            last_used=time.monotonic(),
+                            idle_ttl=self.reason_idle_ttl if role == "reason" else 0.0,
+                            parallel_slots=eff_parallel,
+                        )
+                except httpx.HTTPError:
                     pass
-                raise RuntimeError(f"本地模型启动退出（code={proc.returncode}）：{tail}")
-            try:
-                r = httpx.get(health_url, headers=headers, timeout=1.5, trust_env=False)
-                if r.status_code == 200:
-                    return ManagedServer(
-                        role=role,
-                        model_path=model_path,
-                        backend=backend,
-                        port=port,
-                        api_key=api_key,
-                        process=proc,
-                        last_used=time.monotonic(),
-                        idle_ttl=self.reason_idle_ttl if role == "reason" else 0.0,
-                        parallel_slots=eff_parallel,
-                    )
-            except httpx.HTTPError:
-                pass
-            time.sleep(0.4)
+                time.sleep(0.4)
 
-        proc.terminate()
-        raise RuntimeError(f"本地模型启动超时（{model_path.name}）。")
+            self._terminate_proc_safely(proc)
+            raise RuntimeError(f"本地模型启动超时（{model_path.name}）。")
+        finally:
+            with self._lock:
+                if self._spawning_procs.get(role) is proc:
+                    self._spawning_procs.pop(role, None)
 
     def invalidate_client_pool(self, role: str | None = None) -> None:
-        """Close and evict pooled HTTP clients (e.g. after API settings change)."""
+        """Evict pooled HTTP clients safely (deferred close avoids crashing in-flight requests)."""
         with self._lock:
             if role is None:
                 stale = list(self._client_pool.values())
@@ -595,33 +670,37 @@ class LlamaRuntimeManager:
                 keys = [k for k in self._client_pool if k[0] == role]
                 stale = [self._client_pool.pop(k) for k in keys]
         for sc in stale:
-            sc.close()
+            self._retire_client_later(sc)
 
     def stop_role(self, role: str) -> None:
         with self._lock:
+            self._role_gen[role] = self._role_gen.get(role, 0) + 1
             srv = self._servers.pop(role, None)
+            spawning = self._spawning_procs.pop(role, None)
             stale_keys = [k for k in self._client_pool if k[0] == role]
             stale_clients = [self._client_pool.pop(k) for k in stale_keys]
         for sc in stale_clients:
-            sc.close()
+            self._retire_client_later(sc)
+        if spawning is not None:
+            self._terminate_proc_safely(spawning)
         if srv and srv.alive:
-            srv.process.terminate()
-            try:
-                srv.process.wait(timeout=6)
-            except subprocess.TimeoutExpired:
-                srv.process.kill()
+            self._terminate_proc_safely(srv.process)
         self._emit_status()
 
     def stop_all(self) -> None:
         self._stop_reaper.set()
         with self._lock:
-            roles = list(self._servers.keys())
+            roles = list(set(self._servers.keys()) | set(self._spawning_procs.keys()) | {"translate", "reason"})
             leftover_clients = list(self._client_pool.values())
             self._client_pool.clear()
-        for c in leftover_clients:
-            c.close()
         for role in roles:
             self.stop_role(role)
+        for c in leftover_clients:
+            try:
+                c.close()
+            except Exception:
+                pass
+        self._flush_retired_clients(force=True)
         if sys.platform == "win32" and self._job_handle:
             try:
                 ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(self._job_handle))
@@ -639,6 +718,7 @@ class LlamaRuntimeManager:
                         to_stop.append(role)
             for role in to_stop:
                 self.stop_role(role)
+            self._flush_retired_clients(force=False)
 
     def _emit_status(self) -> None:
         if self._on_status_change:
