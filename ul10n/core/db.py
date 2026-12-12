@@ -300,6 +300,7 @@ class GlobalStore:
                     translation=excluded.translation,
                     source=excluded.source,
                     updated_at=excluded.updated_at
+                WHERE global_memory.source != 'manual' OR excluded.source = 'manual'
                 """,
                 (h, target_lang, original, translation, source, _now()),
             )
@@ -557,6 +558,11 @@ class ProjectStore:
                     ),
                 )
             else:
+                if preserve_locked and source == "xuat_live" and locked is None and (
+                    existing["status"] in (STATUS_EDITED, STATUS_SKIPPED)
+                    or (status == STATUS_FAILED and existing["status"] == STATUS_TRANSLATED)
+                ):
+                    return self._row_to_entry(existing)
                 if preserve_locked and existing["locked"] and locked is not False:
                     if source == "xuat_live":
                         self.conn.execute(
@@ -855,6 +861,8 @@ class ProjectStore:
         # Status filter (independent of source)
         if st == "reviewed":
             where.append("review_level IN ('PASS', 'FIXED') AND status != 'skipped'")
+        elif st == "done":
+            where.append("status IN ('translated', 'edited')")
         elif st == "attention":
             where.append("status IN ('flagged', 'failed')")
         elif st and st not in ("all", "live", "static"):

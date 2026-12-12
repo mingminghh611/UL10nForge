@@ -6,6 +6,12 @@ using System.IO.Compression;
 using System.Reflection;
 using System.Text;
 
+#if NET6_0
+[assembly: System.Runtime.Versioning.TargetFramework(".NETCoreApp,Version=v6.0")]
+#endif
+[assembly: AssemblyVersion("1.0.7.0")]
+[assembly: AssemblyFileVersion("1.0.7.0")]
+
 namespace UL10nForge.FontGuard
 {
     internal sealed class FontGuardConfig
@@ -253,7 +259,6 @@ namespace UL10nForge.FontGuard
             if (helperType == null) return; // XUnity not loaded yet; retry on next pass
 
             if (_xuatFontPatchAttempted) return;
-            _xuatFontPatchAttempted = true;
 
             try
             {
@@ -269,6 +274,7 @@ namespace UL10nForge.FontGuard
                 Type harmonyType = FindType("HarmonyLib.Harmony");
                 Type harmonyMethodType = FindType("HarmonyLib.HarmonyMethod");
                 if (harmonyType == null || harmonyMethodType == null) return;
+                _xuatFontPatchAttempted = true;
 
                 MethodInfo genPrefix = typeof(FontGuardCore).GetMethod(
                     "SafeXUnityGetTextFontPrefix",
@@ -2778,11 +2784,11 @@ namespace UL10nForge.FontGuard
                     object osFont = GetOrCreateOsFont(fontType, fsize);
                     if (!IsUnityNull(osFont))
                     {
-                        if (IsUnityNull(curFont))
+                        if (SetPropOrField(lbl, uiLabelType, "trueTypeFont", osFont) &&
+                            IsUnityNull(curFont) && !IsUnityNull(GetPropOrField(lbl, uiLabelType, "trueTypeFont")))
                         {
                             SetPropOrField(lbl, uiLabelType, "bitmapFont", null);
                         }
-                        SetPropOrField(lbl, uiLabelType, "trueTypeFont", osFont);
                     }
                 }
             }

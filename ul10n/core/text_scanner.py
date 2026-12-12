@@ -447,18 +447,32 @@ def scan_unity_static_texts_detailed(
         return True
 
     root = Path(game_dir).resolve()
-    data_dirs = sorted(
-        (p for p in root.iterdir() if p.is_dir() and p.name.endswith("_Data")),
-        key=lambda p: p.name.casefold(),
-    )
-    if not data_dirs:
+    from ul10n.core.game_detector import _find_unity_layout
+
+    _, data_dir = _find_unity_layout(root)
+    if data_dir is None:
         return report
-    data_dir = data_dirs[0]
 
     try:
         import UnityPy  # noqa: PLC0415
     except ImportError:
         return report
+
+    from contextlib import ExitStack
+    from fsspec.implementations.local import LocalFileSystem
+
+    class ScanFiles(LocalFileSystem):
+        # UnityPy readers can remain in object cycles long after the scan.
+        cachable = False
+
+        def __init__(self, handles):
+            super().__init__()
+            self.handles = handles
+
+        def open(self, path, mode="rb", **kwargs):
+            if mode != "rb":
+                raise ValueError("扫描仅允许只读打开")
+            return self.handles.enter_context(super().open(path, mode, **kwargs))
 
     files: list[Path] = []
     for pat in _ASSET_PATTERNS:
@@ -467,34 +481,34 @@ def scan_unity_static_texts_detailed(
             if p.is_file() and not p.name.endswith((".resS", ".resource"))
         )
 
-    base_env_map: dict[str, object] = {}
-    if files:
-        try:
-            env = UnityPy.load(*[str(f) for f in sorted(set(files))])
-            base_env_map = _scan_unitypy_env(env, add_fn=_add, max_entries=max_entries, report=report)
-        except Exception:
-            pass
-
-    # Safe, strictly bounded read-only pass over Addressables `.bundle` archives (UI & Localization tables only)
-    # Pass `base_env_map` so MonoScript references pointing back to globalgamemanagers/resources resolve cleanly!
-    if len(report.texts) < max_entries:
-        bundles = _collect_safe_addressable_bundles(data_dir)
-        deadline = time.monotonic() + _BUNDLE_SCAN_TIME_BUDGET_SEC
-        for bpath in bundles:
-            if len(report.texts) >= max_entries or time.monotonic() >= deadline:
-                break
+    with ExitStack() as handles:
+        base_env_map: dict[str, object] = {}
+        if files:
             try:
-                b_env = UnityPy.load(str(bpath))
-                _scan_unitypy_env(
-                    b_env,
-                    add_fn=_add,
-                    max_entries=max_entries,
-                    report=report,
-                    shared_env_by_name=base_env_map,
-                )
+                env = UnityPy.load(*[str(f) for f in sorted(set(files))], fs=ScanFiles(handles))
+                base_env_map = _scan_unitypy_env(env, add_fn=_add, max_entries=max_entries, report=report)
             except Exception:
-                continue
+                pass
 
+        # Safe, strictly bounded read-only pass over Addressables `.bundle` archives (UI & Localization tables only)
+        # Pass `base_env_map` so MonoScript references pointing back to globalgamemanagers/resources resolve cleanly!
+        if len(report.texts) < max_entries:
+            bundles = _collect_safe_addressable_bundles(data_dir)
+            deadline = time.monotonic() + _BUNDLE_SCAN_TIME_BUDGET_SEC
+            for bpath in bundles:
+                if len(report.texts) >= max_entries or time.monotonic() >= deadline:
+                    break
+                try:
+                    b_env = UnityPy.load(str(bpath), fs=ScanFiles(handles))
+                    _scan_unitypy_env(
+                        b_env,
+                        add_fn=_add,
+                        max_entries=max_entries,
+                        report=report,
+                        shared_env_by_name=base_env_map,
+                    )
+                except Exception:
+                    continue
     return report
 
 

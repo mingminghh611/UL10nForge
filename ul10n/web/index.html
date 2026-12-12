@@ -125,17 +125,8 @@
         <!-- Empty Onboarding View -->
         <section id="view-empty" class="empty-stage" hidden>
           <div class="empty-card">
-            <div class="empty-icon">
-              <svg viewBox="0 0 36 36" fill="none">
-                <rect x="4" y="4" width="28" height="28" rx="9" stroke="currentColor" stroke-width="1.8"/>
-                <path d="M12 12v8a6 6 0 0 0 12 0v-8" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
-                <circle cx="18" cy="13" r="2.2" fill="currentColor"/>
-              </svg>
-            </div>
-            <h1>打开 Unity 游戏文件夹</h1>
-            <p class="empty-desc">
-              不修改游戏原文件。只读扫描静态界面与本地化表，进入游戏后通过插件实时翻译动态对白，支持随时改译、维护术语与打包离线补丁。
-            </p>
+            <h1>打开游戏目录</h1>
+            <p class="empty-desc">选择包含游戏程序和 <code>_Data</code> 文件夹的目录。打开时只读扫描文本，启动游戏时再接入翻译插件。</p>
             <div class="empty-actions">
               <button class="btn btn-primary btn-lg" id="btn-empty-pick">选择游戏文件夹</button>
             </div>
@@ -186,25 +177,18 @@
               <div class="protection-banner" id="wb-protection-warn" hidden></div>
               <div class="info-banner" id="wb-dynamic-hint" hidden></div>
 
-              <!-- Progress Ring + Clean Stats -->
               <div class="progress-panel" id="wb-progress-panel">
-                <div class="ring-wrap">
-                  <svg class="progress-ring" viewBox="0 0 100 100">
-                    <circle class="ring-bg" cx="50" cy="50" r="42" />
-                    <circle class="ring-fg" id="wb-ring-fg" cx="50" cy="50" r="42" stroke="var(--accent)" stroke-dasharray="263.89" stroke-dashoffset="263.89" />
-                  </svg>
-                  <div class="ring-center">
-                    <span class="ring-pct tabular" id="wb-pct">0%</span>
-                    <span class="ring-label">完成度</span>
-                  </div>
+                <div class="completion">
+                  <label for="wb-progress">翻译进度</label>
+                  <progress id="wb-progress" max="100" value="0"></progress>
+                  <span class="tabular" id="wb-pct">0%</span>
                 </div>
-
                 <div class="stat-grid">
                   <button type="button" class="stat-item" data-kpi-status="all" title="点击查看全部词条">
                     <span class="stat-num tabular" id="st-total">0</span>
                     <span class="stat-lbl">总词条</span>
                   </button>
-                  <button type="button" class="stat-item accent" data-kpi-status="translated" title="点击查看已翻译词条">
+                  <button type="button" class="stat-item accent" data-kpi-status="done" title="点击查看已翻译词条">
                     <span class="stat-num tabular" id="st-done">0</span>
                     <span class="stat-lbl">已翻译</span>
                   </button>
@@ -228,7 +212,7 @@
 
               <!-- Secondary Fine-Control Row -->
               <div class="action-secondary-row">
-                <button class="btn btn-subtle btn-sm" id="btn-scan-texts" title="100% 只读白名单扫描静态 UI 与官方本地化表，绝不碰脚本代码">扫描安全文本</button>
+                <button class="btn btn-subtle btn-sm" id="btn-scan-texts" title="只读扫描界面和本地化表">扫描静态文本</button>
                 <button class="btn btn-subtle btn-sm" id="btn-start-translate">批量翻译</button>
                 <button class="btn btn-subtle btn-sm" id="btn-start-review" title="挑出长句、否定句和术语异常的译文进行复查修正">审校译文</button>
                 <div class="more-menu-wrap">
@@ -281,7 +265,7 @@
           <div class="card live-card">
             <div class="card-head">
               <div>
-                <div class="eyebrow">词条动态</div>
+
                 <h3 class="card-title">最近更新</h3>
               </div>
               <div class="card-head-actions">
@@ -319,14 +303,15 @@
           <div class="editor-toolbar">
             <div class="search-box">
               <svg viewBox="0 0 20 20" fill="none"><circle cx="9" cy="9" r="5.5" stroke="currentColor" stroke-width="1.6"/><path d="M13.5 13.5L17 17" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
-              <input id="editor-search" type="text" placeholder="搜索原文或译文… (按 / 聚焦)" />
+              <input aria-label="搜索原文或译文" id="editor-search" type="text" placeholder="搜索原文或译文… (按 / 聚焦)" />
             </div>
 
             <div class="filter-pills" id="editor-filters">
               <button class="pill active" data-status="all">全部</button>
               <button class="pill" data-status="pending">待翻译 <span class="pill-count tabular" data-count="pending">0</span></button>
-              <button class="pill" data-status="translated">已翻译 <span class="pill-count tabular" data-count="translated">0</span></button>
+              <button class="pill" data-status="done">已翻译 <span class="pill-count tabular" data-count="done">0</span></button>
               <button class="pill" id="pill-reviewed" data-status="reviewed">已审校 <span class="pill-count tabular" data-count="reviewed">0</span></button>
+              <button class="pill" data-status="translated">未修改</button>
               <button class="pill" data-status="edited">已修改 <span class="pill-count tabular" data-count="edited">0</span></button>
               <button class="pill" data-status="attention">需处理 <span class="pill-count tabular" data-count="attention">0</span></button>
               <button class="pill" data-status="skipped">不翻译 <span class="pill-count tabular" data-count="skipped">0</span></button>
@@ -449,7 +434,7 @@
             <aside class="settings-nav" aria-label="设置分类">
               <div class="settings-nav-title">设置</div>
               <nav class="settings-anchor-list" id="settings-anchor-list" role="tablist" aria-orientation="vertical">
-                <button type="button" class="settings-anchor active" data-anchor="sec-engine" role="tab" aria-selected="true">推理管线</button>
+                <button type="button" class="settings-anchor active" data-anchor="sec-engine" role="tab" aria-selected="true">翻译引擎</button>
                 <button type="button" class="settings-anchor" data-anchor="sec-processes" role="tab" aria-selected="false">模型进程</button>
                 <button type="button" class="settings-anchor" data-anchor="sec-preferences" role="tab" aria-selected="false">通用偏好</button>
                 <button type="button" class="settings-anchor" data-anchor="sec-fonts" role="tab" aria-selected="false">游戏字体</button>
@@ -477,7 +462,7 @@
               <!-- SECTION 1: INFERENCE PIPELINE -->
               <section class="settings-section" id="sec-engine">
                 <header class="section-head">
-                  <h3 class="section-title" id="settings-engine-eyebrow">推理管线</h3>
+                  <h3 class="section-title" id="settings-engine-eyebrow">翻译引擎</h3>
                   <span class="section-meta">本地离线或 OpenAI 兼容接口</span>
                 </header>
 

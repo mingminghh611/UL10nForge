@@ -24,7 +24,6 @@ from pydantic import BaseModel
 
 from ul10n import VERSION
 from ul10n.core.exporter import export_entries_as_format
-from ul10n.core.font_compat import sanitize_for_legacy_static_atlas
 from ul10n.core.fonts import get_font_option, list_fonts
 from ul10n.core.game_detector import detect_game, detect_protection_markers
 from ul10n.core.hook_deployer import ensure_ascii_launch_dir, get_xuat_paths
@@ -40,13 +39,6 @@ from ul10n.core.models import (
     STATUS_TRANSLATED,
     VALID_STATUSES,
 )
-from ul10n.core.quality import (
-    apply_quote_style,
-    check_translation_quality,
-    is_safe_for_global_memory,
-    is_translatable,
-    lookup_builtin_ui,
-)
 from ul10n.core.xuat_codec import decode_xuat_line
 from ul10n.engine.context_builder import infer_game_context, sync_context_terms_to_glossary
 from ul10n.engine.llm_client import (
@@ -58,6 +50,7 @@ from ul10n.engine.llm_client import (
 from ul10n.engine.reviewer import is_high_risk_for_review, review_batch_and_refine
 from ul10n.engine.translator import TranslationPipeline
 from ul10n.server.state import AppServices
+from ul10n.server.live import LiveDispatcher
 
 _MASK_PREFIX = "••••"
 _LOCAL_ORIGINS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -318,6 +311,9 @@ def _content_disposition(filename: str) -> str:
 def _safe_prewarm(svc: AppServices, hardware_mode: str, parallel_slots: int | None = None) -> None:
     try:
         svc.runtime.ensure_local_server("translate", hardware_mode=hardware_mode, parallel_slots=parallel_slots)
+        cfg = svc.settings()
+        if cfg.translate_role.mode == "local":
+            svc.runtime.acquire_live_translate_client(cfg)
     except Exception:
         pass
 
@@ -333,11 +329,16 @@ def create_app(
     root_path = Path(app_root).resolve() if app_root else Path(__file__).resolve().parents[2]
     svc = services or AppServices(root_path, data_dir=data_dir)
 
+    live = LiveDispatcher(svc)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         svc.bus.attach_loop(asyncio.get_running_loop())
-        yield
-        svc.shutdown()
+        try:
+            yield
+        finally:
+            await asyncio.to_thread(live.close)
+            await asyncio.to_thread(svc.shutdown)
 
     app = FastAPI(title="UL10nForge", version=VERSION, lifespan=lifespan)
     session_token = secrets.token_urlsafe(24)
@@ -433,320 +434,6 @@ def create_app(
 
     # ── XUAT Real-Time CustomTranslate Endpoint ───────────────────────────
 
-    def _resolve_live_project_id(project_id: str | None) -> str:
-        if project_id and svc.global_store.get_project(project_id):
-            return project_id
-        if svc.active_project_id and svc.global_store.get_project(svc.active_project_id):
-            return svc.active_project_id
-        projects = svc.global_store.list_projects()
-        if projects:
-            return projects[0].id
-        scratch_dir = svc.data_dir / "_default_game"
-        scratch_dir.mkdir(parents=True, exist_ok=True)
-        scratch, _ = svc.open_game_dir(str(scratch_dir))
-        return scratch.id
-
-    def _try_fast_xuat_hit(pid: str, text: str, cfg: AppSettings) -> tuple[bool, str]:
-        """Sub-millisecond zero-LLM resolution for cached, excluded, glossary, builtin, or safe memory hits."""
-        store = svc.project_store(pid)
-        excl = svc.get_live_exclusion_matcher(pid)
-
-        # 1. O(1) hot in-memory entry cache -> fallback SQLite lookup
-        existing = svc.get_cached_entry(pid, text)
-        if existing is None:
-            existing = store.get_by_original(text)
-            if existing is not None:
-                svc.put_cached_entry(pid, existing)
-
-        # 1a. Per-project source exclusion short-circuit (unless user explicitly locked a manual edit)
-        src_excl_rule = excl.match_source(text)
-        if src_excl_rule and not (existing and existing.locked and existing.status == STATUS_EDITED):
-            if not existing or existing.status != STATUS_SKIPPED:
-                skip_entry = store.upsert_entry(
-                    text,
-                    "",
-                    status=STATUS_SKIPPED,
-                    source="xuat_live",
-                    quality_note=f"命中原文排除规则: {src_excl_rule}",
-                )
-                svc.put_cached_entry(pid, skip_entry)
-                svc.bus.publish(
-                    "live_entry",
-                    {
-                        "project_id": pid,
-                        "entry": skip_entry.to_dict(),
-                        "stats": store.stats(max_stale_sec=0.5),
-                        "from_cache": True,
-                    },
-                )
-            return True, text
-
-        if existing and existing.status == STATUS_SKIPPED:
-            return True, text
-        if existing and existing.translation and (
-            existing.locked or existing.status in (STATUS_EDITED, STATUS_TRANSLATED)
-        ):
-            polluted = (
-                not existing.locked
-                and existing.status == STATUS_TRANSLATED
-                and excl.match_output(text, existing.translation) is not None
-            )
-            if not polluted:
-                svc.record_live_line(pid, text)
-                if existing.source != "xuat_live" and existing.id:
-                    live_entry = store.mark_live_seen(existing.id) or existing
-                    svc.put_cached_entry(pid, live_entry)
-                    svc.bus.publish(
-                        "live_entry",
-                        {
-                            "project_id": pid,
-                            "entry": live_entry.to_dict(),
-                            "stats": store.stats(max_stale_sec=0.5),
-                            "from_cache": True,
-                        },
-                    )
-                    return True, live_entry.translation
-                return True, existing.translation
-
-        # 2. Non-translatable short-circuit
-        if not is_translatable(text):
-            return True, text
-
-        _ctx, _glossary, matcher = svc.get_live_translation_bundle(pid)
-
-        # 3. Exact project glossary hit (beats built-in UI & cross-game memory!)
-        exact_term = matcher.exact_project_lookup(text)
-        if exact_term:
-            entry = store.upsert_entry(
-                text, exact_term, status=STATUS_TRANSLATED, source="xuat_live", quality_note=""
-            )
-            svc.put_cached_entry(pid, entry)
-            svc.mark_live_dirty(pid)
-            svc.bus.publish(
-                "live_entry",
-                {"project_id": pid, "entry": entry.to_dict(), "stats": store.stats(max_stale_sec=0.5), "from_cache": True},
-            )
-            return True, exact_term
-
-        # 4. Built-in authoritative UI vocabulary
-        builtin = lookup_builtin_ui(text)
-        if builtin:
-            entry = store.upsert_entry(
-                text, builtin, status=STATUS_TRANSLATED, source="xuat_live", quality_note=""
-            )
-            svc.put_cached_entry(pid, entry)
-            svc.mark_live_dirty(pid)
-            svc.bus.publish(
-                "live_entry",
-                {"project_id": pid, "entry": entry.to_dict(), "stats": store.stats(max_stale_sec=0.5), "from_cache": True},
-            )
-            return True, builtin
-
-        # 5. Context-safe cross-game memory (skipped if sentence contains any project-specific term!)
-        if not matcher.has_project_hit(text):
-            mem_entry = svc.global_store.get_memory_entry(text, cfg.target_lang)
-            if mem_entry:
-                mem_tr, mem_src = mem_entry
-                if (mem_src == "manual" or is_safe_for_global_memory(text, "ai")) and check_translation_quality(
-                    text, mem_tr, exclusion_matcher=excl
-                ).passed:
-                    styled = apply_quote_style(mem_tr, cfg.quote_style)
-                    entry = store.upsert_entry(
-                        text, styled, status=STATUS_TRANSLATED, source="xuat_live", quality_note=""
-                    )
-                    svc.put_cached_entry(pid, entry)
-                    svc.mark_live_dirty(pid)
-                    svc.bus.publish(
-                        "live_entry",
-                        {"project_id": pid, "entry": entry.to_dict(), "stats": store.stats(), "from_cache": True},
-                    )
-                    return True, styled
-
-        return False, ""
-
-    def _handle_xuat_text(project_id: str | None, text: str) -> str:
-        if not text:
-            return ""
-        pid = _resolve_live_project_id(project_id)
-        store = svc.project_store(pid)
-        cfg = svc.settings()
-
-        hit, val = _try_fast_xuat_hit(pid, text, cfg)
-        if hit:
-            return val
-
-        # Singleflight dedup: identical concurrent live requests wait for the leader
-        sf_key = (pid, text)
-        is_leader, sf_evt = svc.acquire_singleflight(sf_key)
-        if not is_leader:
-            sf_evt.wait(timeout=40.0)
-            cached = svc.get_cached_entry(pid, text) or store.get_by_original(text)
-            if cached and cached.status == STATUS_SKIPPED:
-                return text
-            if cached and cached.translation:
-                return cached.translation
-
-        svc.begin_live_request()
-        client: LLMClient | None = None
-        outcome = None
-        try:
-            ctx, glossary, matcher = svc.get_live_translation_bundle(pid)
-            excl_matcher = svc.get_live_exclusion_matcher(pid)
-            prev_lines = svc.recent_live_lines(pid, exclude=text)
-            pipeline = TranslationPipeline(
-                svc.global_store,
-                store,
-                target_lang=cfg.target_lang,
-                temperature=cfg.translate_role.temperature,
-                max_tokens=cfg.translate_role.max_tokens,
-                quote_style=cfg.quote_style,
-            )
-            client = svc.runtime.acquire_live_translate_client(cfg)
-            outcome = pipeline.translate_one(
-                text,
-                client,
-                source="xuat_live",
-                context=ctx,
-                glossary=glossary,
-                glossary_matcher=matcher,
-                exclusion_matcher=excl_matcher,
-                prev_originals=prev_lines,
-            )
-            svc.put_cached_entry(pid, outcome.entry)
-            svc.record_live_line(pid, text)
-        except Exception as exc:
-            # Never return HTTP 500 or empty string to XUAT (prevents 3x retry + SPAM SHUTDOWN)
-            err_entry = store.upsert_entry(
-                text, "", status=STATUS_FAILED, source="xuat_live", quality_note=str(exc)[:120]
-            )
-            svc.put_cached_entry(pid, err_entry)
-            svc.bus.publish(
-                "live_entry",
-                {
-                    "project_id": pid,
-                    "entry": err_entry.to_dict(),
-                    "stats": store.stats(max_stale_sec=0.5),
-                    "from_cache": False,
-                },
-            )
-            return text
-        finally:
-            if client and not getattr(client, "_pooled", False):
-                client.close()
-            svc.end_live_request()
-            if is_leader:
-                svc.release_singleflight(sf_key, sf_evt)
-
-        if outcome.ok and not outcome.from_cache:
-            svc.mark_live_dirty(pid)
-        svc.bus.publish(
-            "live_entry",
-            {
-                "project_id": pid,
-                "entry": outcome.entry.to_dict(),
-                "stats": store.stats(max_stale_sec=0.5),
-                "from_cache": outcome.from_cache,
-            },
-        )
-        return ((outcome.translation or "").strip() or text) if outcome.ok else text
-
-    def _handle_xuat_batch_cloud(project_id: str | None, items: list[str]) -> list[str] | None:
-        """Micro-batch 3+ live cache-miss items in ONE cloud JSON call to prevent 429 & cut tokens 80%."""
-        cfg = svc.settings()
-        if cfg.translate_role.mode != "api" or is_hy_mt_model(cfg.translate_role.model):
-            return None
-        pid = _resolve_live_project_id(project_id)
-        resolved: list[str | None] = [None] * len(items)
-        miss_indices: dict[str, list[int]] = {}
-        miss_order: list[str] = []
-
-        for idx, text in enumerate(items):
-            if not text:
-                resolved[idx] = ""
-                continue
-            hit, val = _try_fast_xuat_hit(pid, text, cfg)
-            if hit:
-                resolved[idx] = val
-                continue
-            if text not in miss_indices:
-                miss_indices[text] = []
-                miss_order.append(text)
-            miss_indices[text].append(idx)
-
-        if not miss_order:
-            return [resolved[i] if resolved[i] is not None else items[i] for i in range(len(items))]
-        if len(miss_order) == 1:
-            t = miss_order[0]
-            tr_out = _handle_xuat_text(pid, t)
-            for pos in miss_indices.get(t, ()):
-                resolved[pos] = tr_out
-            return [resolved[i] if resolved[i] is not None else items[i] for i in range(len(items))]
-
-        store = svc.project_store(pid)
-        svc.begin_live_request()
-        client: LLMClient | None = None
-        try:
-            ctx, glossary, matcher = svc.get_live_translation_bundle(pid)
-            excl_matcher = svc.get_live_exclusion_matcher(pid)
-            pipeline = TranslationPipeline(
-                svc.global_store,
-                store,
-                target_lang=cfg.target_lang,
-                temperature=cfg.translate_role.temperature,
-                max_tokens=cfg.translate_role.max_tokens,
-                quote_style=cfg.quote_style,
-            )
-            client = svc.runtime.acquire_live_translate_client(cfg)
-            miss_entries = [Entry(id=None, original=t, source="xuat_live") for t in miss_order]
-            outcomes = pipeline.translate_batch_cloud(
-                miss_entries,
-                client,
-                context=ctx,
-                glossary=glossary,
-                glossary_matcher=matcher,
-                exclusion_matcher=excl_matcher,
-                max_items_per_batch=12,
-                max_workers=cfg.cloud_concurrency,
-            )
-            any_fresh = False
-            for oc in outcomes:
-                svc.put_cached_entry(pid, oc.entry)
-                svc.record_live_line(pid, oc.entry.original)
-                if oc.ok and not oc.from_cache:
-                    any_fresh = True
-                tr_out = ((oc.translation or "").strip() or oc.entry.original) if oc.ok else oc.entry.original
-                for pos in miss_indices.get(oc.entry.original, ()):
-                    resolved[pos] = tr_out
-            if any_fresh:
-                svc.mark_live_dirty(pid)
-            if outcomes:
-                svc.bus.publish(
-                    "live_entry",
-                    {
-                        "project_id": pid,
-                        "entry": outcomes[-1].entry.to_dict(),
-                        "stats": store.stats(),
-                        "from_cache": False,
-                    },
-                )
-        except Exception as exc:
-            _LOG.warning("Cloud live micro-batch failed, returning original texts without retry storm: %s", exc)
-            return [resolved[i] if resolved[i] is not None else items[i] for i in range(len(items))]
-        finally:
-            if client and not getattr(client, "_pooled", False):
-                client.close()
-            svc.end_live_request()
-
-        return [resolved[i] if resolved[i] is not None else items[i] for i in range(len(items))]
-
-    def _deliver_xuat_text(project_id: str | None, text: str) -> str:
-        if not text:
-            return text
-        pid = _resolve_live_project_id(project_id)
-        if pid and svc.is_legacy_static_tmp_project(pid):
-            return sanitize_for_legacy_static_atlas(text)
-        return text
-
     @app.get("/xuat/translate")
     @app.get("/xuat/translate/{project_id}")
     async def xuat_translate_get(
@@ -756,45 +443,37 @@ def create_app(
         to_lang: str = Query(default="zh", alias="to"),
     ):
         _ = (from_lang, to_lang)
-        translated = await asyncio.to_thread(_handle_xuat_text, project_id, (text or "")[:_MAX_XUAT_ITEM_CHARS])
-        return PlainTextResponse(_deliver_xuat_text(project_id, translated))
+        result = await live.translate(project_id, [text[:_MAX_XUAT_ITEM_CHARS]])
+        return PlainTextResponse(result[0])
 
     @app.post("/xuat/translate")
     @app.post("/xuat/translate/{project_id}")
     async def xuat_translate_post(request: Request, project_id: str | None = None):
         ctype = (request.headers.get("content-type") or "").lower()
-        raw_bytes = await request.body()
-        if len(raw_bytes) > _MAX_XUAT_BODY_BYTES:
-            raise HTTPException(status_code=413, detail="实时翻译请求体过大")
-        raw_text = raw_bytes.decode("utf-8", errors="replace")
-        body: Any = None
-        if "application/json" in ctype or raw_text.lstrip().startswith('{"texts":') or raw_text.lstrip().startswith('{"text":'):
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > _MAX_XUAT_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="实时翻译请求体过大")
+            raw.extend(chunk)
+        raw_text = raw.decode("utf-8-sig", errors="replace")
+        if "application/json" in ctype or re.match(r'^\s*\{\s*"texts?"\s*:', raw_text):
             try:
                 body = json.loads(raw_text)
-            except Exception:
-                body = None
-        if isinstance(body, dict):
-            if isinstance(body.get("texts"), list):
-                if len(body["texts"]) > _MAX_XUAT_BATCH_ITEMS:
-                    raise HTTPException(status_code=413, detail="单次批量实时翻译条数超限")
-                items = [str(item)[:_MAX_XUAT_ITEM_CHARS] for item in body["texts"]]
-                # Try cloud micro-batching for 2+ uncached lines (speaker + dialogue in 1 single RTT!)
-                if len(items) >= 2:
-                    batched = await asyncio.to_thread(_handle_xuat_batch_cloud, project_id, items)
-                    if batched is not None:
-                        return {"translations": [_deliver_xuat_text(project_id, s) for s in batched]}
-                # Run remaining / local items concurrently (bounded by batch cap)
-                tasks = [asyncio.to_thread(_handle_xuat_text, project_id, t) for t in items]
-                results = await asyncio.gather(*tasks)
-                return {"translations": [_deliver_xuat_text(project_id, s) for s in results]}
-            if "text" in body:
-                text = str(body.get("text") or "")[:_MAX_XUAT_ITEM_CHARS]
-                translated = await asyncio.to_thread(_handle_xuat_text, project_id, text)
-                return {"translation": _deliver_xuat_text(project_id, translated)}
-        translated = await asyncio.to_thread(_handle_xuat_text, project_id, raw_text[:_MAX_XUAT_ITEM_CHARS])
-        return PlainTextResponse(_deliver_xuat_text(project_id, translated))
-
-    # ── Projects & Hook Management ────────────────────────────────────────
+            except (ValueError, RecursionError) as exc:
+                raise HTTPException(status_code=400, detail="无效的翻译请求") from exc
+            if not isinstance(body, dict):
+                raise HTTPException(status_code=400, detail="需要 text 或 texts")
+            batch = "texts" in body
+            items = body["texts"] if batch else [body.get("text")]
+            if not isinstance(items, list) or not all(isinstance(t, str) for t in items):
+                raise HTTPException(status_code=400, detail="翻译内容必须是字符串")
+            if len(items) > _MAX_XUAT_BATCH_ITEMS:
+                raise HTTPException(status_code=413, detail="单次批量实时翻译条数超限")
+            clean = [re.sub(r"[\ud800-\udfff]", "\ufffd", t[:_MAX_XUAT_ITEM_CHARS]) for t in items]
+            results = await live.translate(project_id, clean)
+            return {"translations": results} if batch else {"translation": results[0]}
+        result = await live.translate(project_id, [raw_text[:_MAX_XUAT_ITEM_CHARS]])
+        return PlainTextResponse(result[0])
 
     @app.get("/api/projects")
     async def list_projects():
@@ -818,7 +497,10 @@ def create_app(
 
     @app.post("/api/projects/open")
     async def open_project(req: OpenProjectReq):
-        p = Path(req.game_dir.strip().strip('"'))
+        raw_path = req.game_dir.strip().strip('"').strip()
+        if not raw_path:
+            raise HTTPException(status_code=400, detail="请填写游戏目录")
+        p = Path(raw_path)
         if not p.is_dir():
             raise HTTPException(status_code=400, detail="请选择有效的游戏文件夹路径")
         project, import_stats = await asyncio.to_thread(svc.open_game_dir, str(p))
@@ -840,11 +522,12 @@ def create_app(
         }
 
     @app.get("/api/projects/{project_id}")
-    async def get_project(project_id: str):
+    async def get_project(project_id: str, activate: bool = True):
         project = svc.global_store.get_project(project_id)
         if not project:
             raise HTTPException(status_code=404, detail="项目不存在")
-        svc.active_project_id = project_id
+        if activate:
+            svc.active_project_id = project_id
         store = svc.project_store(project_id)
         diag = await asyncio.to_thread(svc.get_project_diagnostics, project)
         p_dict = project.to_dict()
@@ -874,7 +557,7 @@ def create_app(
         if not svc.global_store.get_project(project_id):
             raise HTTPException(status_code=404, detail="项目不存在")
         try:
-            await asyncio.to_thread(svc.remove_project, project_id)
+            await asyncio.to_thread(live.exclusive, svc.remove_project, project_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except RuntimeError as exc:
@@ -885,13 +568,18 @@ def create_app(
     async def clear_project(project_id: str, req: ClearProjectReq):
         if not svc.global_store.get_project(project_id):
             raise HTTPException(status_code=404, detail="项目不存在")
-        res = await asyncio.to_thread(
-            svc.clear_project_records,
-            project_id,
-            clear_game_dict=req.clear_game_dict,
-            clear_context=req.clear_context,
-            rescan=req.rescan,
-        )
+        if svc.tasks.running_project_id() == project_id:
+            raise HTTPException(status_code=409, detail="翻译尚未完成，请稍后再清空记录")
+        try:
+            res = await asyncio.to_thread(
+                live.exclusive, svc.clear_project_records,
+                project_id,
+                clear_game_dict=req.clear_game_dict,
+                clear_context=req.clear_context,
+                rescan=req.rescan,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"ok": True, **res}
 
     @app.post("/api/projects/{project_id}/deploy")
@@ -995,13 +683,15 @@ def create_app(
             raise HTTPException(status_code=404, detail="项目不存在")
         svc.global_store.set_source_lang(project_id, req.source_lang)
         refreshed = svc.global_store.get_project(project_id)
+        sync_error = ""
         if refreshed and refreshed.hook_deployed:
             try:
                 await asyncio.to_thread(svc.refresh_project_hook_config, project_id)
-            except Exception:
-                pass
+            except Exception as exc:
+                sync_error = str(exc)
         return {
             "ok": True,
+            "sync_error": sync_error,
             "project": refreshed.to_dict() if refreshed else project.to_dict(),
             "effective_source_lang": svc.resolve_effective_source_lang(refreshed or project),
         }
@@ -1277,8 +967,8 @@ def create_app(
         new_locked = req.locked
         if req.translation is not None and new_status is None:
             new_status = STATUS_EDITED if req.translation.strip() else STATUS_PENDING
-        if req.translation is not None and req.translation.strip() and new_locked is None:
-            new_locked = True
+        if req.translation is not None and new_locked is None:
+            new_locked = bool(req.translation.strip())
 
         entry = store.update_entry_by_id(
             entry_id,
@@ -1286,7 +976,8 @@ def create_app(
             status=new_status,
             locked=new_locked,
             quality_note="" if req.translation is not None else None,
-            review_reason="" if new_status == STATUS_EDITED else None,
+            review_level="" if req.translation is not None else None,
+            review_reason="" if req.translation is not None else None,
         )
         if not entry:
             raise HTTPException(status_code=404, detail="条目不存在")
@@ -2308,7 +1999,7 @@ def create_app(
         updated.font_id = get_font_option(svc.app_root, updated.font_id).id
         svc.global_store.save_settings(updated)
         if old.hardware_mode != updated.hardware_mode:
-            await asyncio.to_thread(svc.runtime.stop_all)
+            await asyncio.to_thread(svc.runtime.stop_models)
         else:
             if (old.translate_role.mode == "local" and updated.translate_role.mode == "api") or (
                 old.local_concurrency != updated.local_concurrency and updated.translate_role.mode == "local"
@@ -2415,7 +2106,7 @@ def create_app(
         if req.role in ("translate", "reason"):
             await asyncio.to_thread(svc.runtime.stop_role, req.role)
         else:
-            await asyncio.to_thread(svc.runtime.stop_all)
+            await asyncio.to_thread(svc.runtime.stop_models)
         return {"ok": True, "runtime": svc.runtime_status()}
 
     @app.post("/api/runtime/test")

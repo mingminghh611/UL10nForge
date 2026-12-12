@@ -159,13 +159,11 @@ def inspect_game_font_profile(
     if not root.is_dir():
         return GameFontProfile(unity_tuple=ver)
 
-    data_dirs = sorted(
-        (p for p in root.iterdir() if p.is_dir() and p.name.endswith("_Data")),
-        key=lambda p: p.name.casefold(),
-    )
-    if not data_dirs:
+    from ul10n.core.game_detector import _find_unity_layout
+
+    _, data_dir = _find_unity_layout(root)
+    if data_dir is None:
         return GameFontProfile(unity_tuple=ver)
-    data_dir = data_dirs[0]
 
     markers = (
         b"TMP_FontAsset",

@@ -177,6 +177,8 @@ class InGameOverlayHUD:
     def _on_bus_event(self, payload: dict[str, Any]) -> None:
         if payload.get("type") == "live_entry":
             data = payload.get("data") or {}
+            if data.get("project_id") != self.services.active_project_id:
+                return
             ent = data.get("entry") or {}
             eid = ent.get("id")
             if eid is not None:
@@ -184,6 +186,7 @@ class InGameOverlayHUD:
                 with self._recent_lock:
                     self._recent_live_ids[int(eid)] = now
                     if len(self._recent_live_ids) > 256:
+                        self._recent_live_ids.pop(next(iter(self._recent_live_ids)))
                         cutoff = now - 60.0
                         self._recent_live_ids = {k: v for k, v in self._recent_live_ids.items() if v >= cutoff}
             # Zero Tkinter queue churn while HUD is hidden during active gameplay
@@ -782,6 +785,15 @@ class InGameOverlayHUD:
 
         def _refresh_list(keep_selection: bool = True) -> None:
             proj = _active_project()
+            if ui_state.get("project_id") != (proj.id if proj else None):
+                if _is_user_typing_dirty():
+                    _set_status("项目已切换，请先保存当前项目的草稿", warn)
+                    return
+                ui_state.update(selected_id=None, latest_top_id=None, loaded_tr="", loaded_orig="")
+                txt_tr.delete("1.0", "end")
+                txt_orig.delete("1.0", "end")
+                with self._recent_lock:
+                    self._recent_live_ids.clear()
             if not proj:
                 lbl_title.configure(text="尚未打开游戏项目")
                 tree.delete(*tree.get_children())
@@ -1095,6 +1107,16 @@ class InGameOverlayHUD:
         last_live_refresh = {"ts": 0.0, "pending": False}
 
         def _drain_commands() -> None:
+            try:
+                _process_commands()
+            except Exception as exc:
+                if not self._stop_evt.is_set():
+                    _set_status(f"刷新失败：{exc}", danger)
+            finally:
+                if not self._stop_evt.is_set():
+                    root.after(120 if self._visible else 500, _drain_commands)
+
+        def _process_commands() -> None:
             need_refresh = False
             while True:
                 try:
@@ -1147,7 +1169,6 @@ class InGameOverlayHUD:
                     last_live_refresh["pending"] = False
                     _refresh_list(keep_selection=True)
             # Slow idle poll when hidden (500ms) so background overlay uses virtually zero CPU during gameplay
-            root.after(120 if self._visible else 500, _drain_commands)
 
         root.after(200, _drain_commands)
         try:

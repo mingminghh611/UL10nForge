@@ -63,7 +63,15 @@ const SOURCE_LANG_LABELS = {
 
 /* ── HTTP & Toast Helpers ──────────────────────────────────────────── */
 
-async function api(path, options = {}) {
+let settingsQueue = Promise.resolve();
+function api(path, options = {}) {
+  if (path !== "/api/settings" || options.method !== "PUT") return request(path, options);
+  const next = settingsQueue.then(() => request(path, options));
+  settingsQueue = next.catch(() => {});
+  return next;
+}
+
+async function request(path, options) {
   const headers = {
     "Content-Type": "application/json",
     ...(SESSION_TOKEN ? { "X-UL10n-Token": SESSION_TOKEN } : {}),
@@ -74,7 +82,9 @@ async function api(path, options = {}) {
     init.body = JSON.stringify(init.body);
   }
   const resp = await fetch(path, init);
-  const data = await resp.json().catch(() => ({}));
+  const data = await resp.json().catch(() => {
+    throw new Error(`服务返回了无法读取的数据 (${resp.status})`);
+  });
   if (!resp.ok) {
     if (resp.status === 403 && String(data.detail || "").includes("会话令牌")) {
       toast("后台服务已重启，正在自动刷新同步页面…");
@@ -82,6 +92,7 @@ async function api(path, options = {}) {
     }
     throw new Error(data.detail || `请求失败 (${resp.status})`);
   }
+  if (data.font_sync_error) toast("设置已保存，插件同步失败：" + data.font_sync_error, "err");
   return data;
 }
 
@@ -91,7 +102,9 @@ function toast(message, type = "ok") {
   const el = document.createElement("div");
   el.className = `toast ${type}`;
   el.textContent = message;
+  while (stack.childElementCount >= 2) stack.firstElementChild.remove();
   stack.appendChild(el);
+  el.setAttribute("role", type === "err" ? "alert" : "status");
   setTimeout(() => {
     el.style.opacity = "0";
     el.style.transform = "translateX(14px)";
@@ -264,8 +277,8 @@ function applySoundUI(enabled) {
   }
   const icoOn = $("#icon-sound-on");
   const icoOff = $("#icon-sound-off");
-  if (icoOn) icoOn.hidden = !on;
-  if (icoOff) icoOff.hidden = on;
+  if (icoOn) icoOn.toggleAttribute("hidden", !on);
+  if (icoOff) icoOff.toggleAttribute("hidden", on);
   const chk = $("#chk-sound-effects");
   if (chk) chk.checked = on;
 }
@@ -356,8 +369,8 @@ function applyTheme(theme) {
   const t = theme === "light" || theme === "system" ? theme : "dark";
   document.documentElement.setAttribute("data-theme", t);
   const isLight = _effectiveThemeIsLight(t);
-  $("#icon-sun").hidden = !isLight;
-  $("#icon-moon").hidden = isLight;
+  $("#icon-sun").toggleAttribute("hidden", !isLight);
+  $("#icon-moon").toggleAttribute("hidden", isLight);
   $$("#seg-theme button").forEach((b) => b.classList.toggle("active", b.dataset.val === t));
 }
 
@@ -490,6 +503,12 @@ async function selectProject(projectId) {
       api(`/api/projects/${encodeURIComponent(projectId)}/entries?limit=12`),
     ]);
     if (reqSeq !== _projReqSeq) return;
+    if (state.project?.id !== projectId) {
+      ++_entriesReqSeq;
+      ++_glossaryReqSeq;
+      $("#editor-list").replaceChildren();
+      $("#glossary-list").replaceChildren();
+    }
     state.project = data.project;
     state.stats = data.stats;
     state.context = data.context;
@@ -505,6 +524,7 @@ async function selectProject(projectId) {
     switchTab(state.tab);
   } catch (err) {
     if (reqSeq !== _projReqSeq) return;
+    renderProjectSelector();
     toast(err.message, "err");
   }
 }
@@ -588,6 +608,7 @@ function renderWorkbench() {
           fixBtn.textContent = "修复中…";
           try {
             const res = await api(`/api/projects/${p.id}/repair-hook`, { method: "POST" });
+            if (state.project?.id !== p.id) return;
             if (res.project) state.project = res.project;
             renderWorkbench();
             sfx.save();
@@ -632,10 +653,8 @@ function renderWorkbench() {
     if (isIl2cpp) $("#wb-loader-select").value = p.loader || "bepinex";
   }
 
-  // Progress ring
   const pct = Math.max(0, Math.min(100, st.percent || 0));
-  const circumference = 263.89;
-  $("#wb-ring-fg").style.strokeDashoffset = String(circumference * (1 - pct / 100));
+  $("#wb-progress").value = pct;
   $("#wb-pct").textContent = `${pct}%`;
 
   animateNum($("#st-total"), st.total ?? 0);
@@ -781,6 +800,7 @@ let liveSyncTimer = null;
 let liveSyncInFlight = false;
 let liveSyncQueued = false;
 let lastProgressSyncAt = 0;
+let liveFrame = 0;
 
 function formatEta(remaining, speedPerMin) {
   if (!remaining || remaining <= 0 || !speedPerMin || speedPerMin <= 0) return "";
@@ -804,10 +824,11 @@ function scheduleLiveSync({ immediate = false } = {}) {
     const pid = state.project.id;
     try {
       const [data, recent] = await Promise.all([
-        api(`/api/projects/${pid}`),
+        api(`/api/projects/${pid}?activate=false`),
         api(`/api/projects/${pid}/entries?limit=12`),
       ]);
       if (!state.project || state.project.id !== pid) return;
+      if (sseConnected) updateSsePill(true);
       state.project = data.project;
       state.stats = data.stats;
       state.context = data.context;
@@ -819,7 +840,8 @@ function scheduleLiveSync({ immediate = false } = {}) {
       if (state.tab === "editor" && !editingNow) {
         await loadEntries({ skipWorkbench: true });
       }
-    } catch {
+    } catch (err) {
+      updateSsePill(false, "同步失败");
       // ignore transient sync errors
     } finally {
       liveSyncInFlight = false;
@@ -1047,6 +1069,7 @@ async function loadEntries({ skipWorkbench = false } = {}) {
   try {
     const data = await api(`/api/projects/${pid}/entries?${q}`);
     if (reqSeq !== _entriesReqSeq || !state.project || state.project.id !== pid) return;
+    if (skipWorkbench && document.querySelector(".entry-textarea:is(.dirty,:focus)")) return;
     state.editor.entries = data.entries || [];
     state.editor.total = data.total || 0;
     state.stats = data.stats;
@@ -1059,6 +1082,7 @@ async function loadEntries({ skipWorkbench = false } = {}) {
 }
 
 function renderEditorList() {
+  const rowProject = state.project.id;
   const list = $("#editor-list");
   const entries = state.editor.entries;
   const entryMap = new Map(entries.map((e) => [e.id, e]));
@@ -1067,7 +1091,7 @@ function renderEditorList() {
     const emptyHint =
       state.editor.source === "live"
         ? "暂无游戏内实时翻译记录。启动游戏游玩时，画面中出现的动态与剧情文本会自动捕获并实时显示在这里。"
-        : "当前筛选下没有词条。可在工作台点击「扫描安全文本」、启动游戏实时捕获，或点击右上角「+ 添加」。";
+        : "当前筛选下没有词条。可在工作台点击「扫描静态文本」、启动游戏实时捕获，或点击右上角「+ 添加」。";
     list.innerHTML = `<div class="feed-empty" style="margin:18px">${emptyHint}</div>`;
   } else {
     list.innerHTML = entries
@@ -1091,14 +1115,14 @@ function renderEditorList() {
         return `
           <div class="entry-row ${isSel ? "is-selected" : ""}" data-id="${e.id}" data-source="${escapeHtml(e.source || "")}">
             <label class="row-check-wrap">
-              <input type="checkbox" class="row-check" ${isSel ? "checked" : ""} />
+              <input type="checkbox" aria-label="选择词条 ${e.id}" class="row-check" ${isSel ? "checked" : ""} />
             </label>
             <div>
               <div class="entry-orig">${escapeHtml(e.original)}</div>
               ${noteHtml}
             </div>
             <div class="entry-tr-wrap">
-              <textarea class="entry-textarea ${isSkipped ? "is-skipped" : ""}" rows="1" ${isSkipped ? "disabled" : ""} data-orig-val="${escapeHtml(taVal)}" placeholder="${taPlaceholder}">${escapeHtml(taVal)}</textarea>
+              <textarea aria-label="词条 ${e.id} 译文" class="entry-textarea ${isSkipped ? "is-skipped" : ""}" rows="1" ${isSkipped ? "disabled" : ""} data-orig-val="${escapeHtml(taVal)}" placeholder="${taPlaceholder}">${escapeHtml(taVal)}</textarea>
               ${prevDiffHtml}
               <div class="entry-badges">${buildEntryBadgesHtml(e)}</div>
             </div>
@@ -1176,10 +1200,21 @@ function renderEditorList() {
       ta.style.height = Math.max(36, ta.scrollHeight) + "px";
     };
 
+    row.addEventListener("click", (ev) => {
+      if (saveInFlight && ev.target.closest(".row-btn:not(.btn-save-row)")) {
+        ev.stopImmediatePropagation();
+        toast("正在保存，请稍后再操作");
+      }
+    }, true);
     let saveFlashTimer = null;
     let saveInFlight = false;
+    let saveQueued = false;
     const saveEntry = async ({ force = false } = {}) => {
-      if (!saveBtn || saveInFlight) return;
+      if (!saveBtn) return;
+      if (saveInFlight) {
+        saveQueued = true;
+        return;
+      }
       const val = ta.value;
       const dirty = val !== ta.dataset.origVal;
       if (!dirty && !force) return;
@@ -1191,11 +1226,19 @@ function renderEditorList() {
       saveBtn.disabled = true;
       saveBtn.textContent = "保存中…";
       try {
-        const res = await api(`/api/projects/${state.project.id}/entries/${id}`, {
+        const res = await api(`/api/projects/${rowProject}/entries/${id}`, {
           method: "PATCH",
           body: { translation: val },
         });
         ta.dataset.origVal = res.entry.translation;
+        if (ta.value !== val) {
+          ta.classList.add("dirty");
+          saveBtn.classList.add("save-active");
+          saveBtn.textContent = "保存";
+          saveQueued = true;
+          return;
+        }
+        if (rowProject !== state.project?.id) return;
         ta.classList.remove("dirty");
         saveBtn.classList.remove("save-active");
         state.stats = res.stats;
@@ -1214,13 +1257,17 @@ function renderEditorList() {
           if (saveBtn) saveBtn.textContent = "保存";
         }, 1200);
         sfx.save();
-        toast("译文已保存并热同步到游戏");
+        toast("译文已保存");
       } catch (err) {
         saveBtn.textContent = "保存";
         toast(err.message, "err");
       } finally {
         saveInFlight = false;
         saveBtn.disabled = false;
+        if (saveQueued) {
+          saveQueued = false;
+          if (ta.value !== ta.dataset.origVal) await saveEntry();
+        }
       }
     };
 
@@ -1254,10 +1301,11 @@ function renderEditorList() {
 
     if (retransBtn) {
       retransBtn.addEventListener("click", async () => {
+        ta.readOnly = true;
         retransBtn.disabled = true;
         retransBtn.textContent = "翻译中…";
         try {
-          const res = await api(`/api/projects/${state.project.id}/entries/${id}/retranslate`, {
+          const res = await api(`/api/projects/${rowProject}/entries/${id}/retranslate`, {
             method: "POST",
             body: {},
           });
@@ -1265,6 +1313,7 @@ function renderEditorList() {
           ta.dataset.origVal = res.entry.translation;
           ta.classList.remove("dirty");
           autoResize();
+          if (state.project?.id !== rowProject) return;
           state.stats = res.stats;
           if (entryObj) Object.assign(entryObj, res.entry);
           row.querySelector(".entry-badges").innerHTML = buildEntryBadgesHtml(res.entry);
@@ -1275,6 +1324,7 @@ function renderEditorList() {
         } catch (err) {
           toast(err.message, "err");
         } finally {
+          ta.readOnly = false;
           retransBtn.disabled = false;
           retransBtn.textContent = "重译";
         }
@@ -1284,7 +1334,8 @@ function renderEditorList() {
     if (undoBtn) {
       undoBtn.addEventListener("click", async () => {
         try {
-          const res = await api(`/api/projects/${state.project.id}/entries/${id}/restore`, { method: "POST" });
+          const res = await api(`/api/projects/${rowProject}/entries/${id}/restore`, { method: "POST" });
+          if (state.project?.id !== rowProject) return;
           state.stats = res.stats;
           sfx.save();
           loadEntries();
@@ -1303,10 +1354,11 @@ function renderEditorList() {
         // Short phrase with translation -> add directly; long sentence -> prefill Glossary tab so user trims exact term
         if (origText.length <= 28 && trText && trText.length <= 28) {
           try {
-            const res = await api(`/api/projects/${state.project.id}/glossary`, {
+            const res = await api(`/api/projects/${rowProject}/glossary`, {
               method: "POST",
               body: { term: origText, translation: trText, category: "术语" },
             });
+            if (rowProject !== state.project?.id) return;
             sfx.save();
             if ((res.impacted_count || 0) > 0) {
               state.glossaryImpact = { term: origText, translation: trText, count: res.impacted_count };
@@ -1333,7 +1385,8 @@ function renderEditorList() {
     if (skipBtn) {
       skipBtn.addEventListener("click", async () => {
         try {
-          const res = await api(`/api/projects/${state.project.id}/entries/${id}/skip`, { method: "POST" });
+          const res = await api(`/api/projects/${rowProject}/entries/${id}/skip`, { method: "POST" });
+          if (state.project?.id !== rowProject) return;
           state.stats = res.stats;
           sfx.tap();
           loadEntries();
@@ -1347,7 +1400,8 @@ function renderEditorList() {
     if (unskipBtn) {
       unskipBtn.addEventListener("click", async () => {
         try {
-          const res = await api(`/api/projects/${state.project.id}/entries/${id}/unskip`, { method: "POST" });
+          const res = await api(`/api/projects/${rowProject}/entries/${id}/unskip`, { method: "POST" });
+          if (state.project?.id !== rowProject) return;
           state.stats = res.stats;
           sfx.tap();
           loadEntries();
@@ -1388,7 +1442,7 @@ function renderEditorList() {
           : [];
         if (!curSrc.includes(line)) curSrc.push(line);
         try {
-          const res = await api(`/api/projects/${state.project.id}/exclusions`, {
+          const res = await api(`/api/projects/${rowProject}/exclusions`, {
             method: "PUT",
             body: {
               source_patterns: curSrc,
@@ -1396,6 +1450,7 @@ function renderEditorList() {
               apply_existing: true,
             },
           });
+          if (rowProject !== state.project?.id) return;
           state.exclusions = res.rules || { source_patterns: curSrc, output_patterns: curOut };
           if (res.stats) state.stats = res.stats;
           renderExclusionBadge();
@@ -1454,6 +1509,14 @@ async function refreshGlossaryCounts() {
   }
 }
 
+function queueEdits(save) {
+  let pending = Promise.resolve();
+  return () => {
+    pending = pending.then(save).catch(err => toast(err.message, "err"));
+    return pending;
+  };
+}
+
 async function loadGlossaryView() {
   const reqSeq = ++_glossaryReqSeq;
   const sub = state.glossarySubtab;
@@ -1492,7 +1555,7 @@ async function loadGlossaryView() {
       )
       .join("");
     $$(".mem-tr-input").forEach((inp) => {
-      const saveMem = async () => {
+      const saveMem = queueEdits(async () => {
         const val = inp.value.trim();
         if (!val || val === inp.dataset.orig) {
           inp.value = inp.dataset.orig;
@@ -1510,9 +1573,9 @@ async function loadGlossaryView() {
           toast("翻译记忆已更新");
         } catch (err) {
           toast(err.message, "err");
-          inp.value = inp.dataset.orig;
+          if (inp.value.trim() === val) inp.value = inp.dataset.orig;
         }
-      };
+      });
       inp.addEventListener("blur", saveMem);
       inp.addEventListener("keydown", (e) => {
         if (e.key === "Enter") {
@@ -1576,7 +1639,7 @@ async function loadGlossaryView() {
     const srcInp = row.querySelector(".term-src-edit");
     const dstInp = row.querySelector(".term-dst-edit");
     const catSel = row.querySelector(".term-cat-edit");
-    const saveTerm = async () => {
+    const saveTerm = queueEdits(async () => {
       const term = srcInp.value.trim();
       const translation = dstInp.value.trim();
       const category = catSel.value;
@@ -1590,6 +1653,7 @@ async function loadGlossaryView() {
       }
       try {
         const res = await api(`${baseUrl}/${id}`, { method: "PUT", body: { term, translation, category } });
+        if (reqSeq !== _glossaryReqSeq) return;
         srcInp.dataset.orig = term;
         dstInp.dataset.orig = translation;
         catSel.dataset.orig = category;
@@ -1603,11 +1667,12 @@ async function loadGlossaryView() {
         }
       } catch (err) {
         toast(err.message, "err");
+        if (srcInp.value.trim() !== term || dstInp.value.trim() !== translation) return;
         srcInp.value = srcInp.dataset.orig;
         dstInp.value = dstInp.dataset.orig;
         catSel.value = catSel.dataset.orig;
       }
-    };
+    });
     [srcInp, dstInp].forEach((inp) => {
       inp.addEventListener("blur", saveTerm);
       inp.addEventListener("keydown", (e) => {
@@ -1738,6 +1803,9 @@ function renderFontPicker() {
   });
 }
 
+let apiDraftVersion = 0;
+let savedDraftVersion = 0;
+
 function renderSettings() {
   const s = state.settings;
   if (!s) return;
@@ -1760,12 +1828,14 @@ function renderSettings() {
   const localConcSel = $("#sel-local-concurrency");
   if (localConcSel) localConcSel.value = String(s.local_concurrency || 2);
 
-  $("#api-tr-url").value = s.translate_role?.base_url || "";
-  $("#api-tr-model").value = s.translate_role?.model || "";
-  $("#api-tr-key").value = s.translate_role?.api_key || "";
-  $("#api-rs-url").value = s.reason_role?.base_url || "";
-  $("#api-rs-model").value = s.reason_role?.model || "";
-  $("#api-rs-key").value = s.reason_role?.api_key || "";
+  if (apiDraftVersion === savedDraftVersion) {
+    $("#api-tr-url").value = s.translate_role?.base_url || "";
+    $("#api-tr-model").value = s.translate_role?.model || "";
+    $("#api-tr-key").value = s.translate_role?.api_key || "";
+    $("#api-rs-url").value = s.reason_role?.base_url || "";
+    $("#api-rs-model").value = s.reason_role?.model || "";
+    $("#api-rs-key").value = s.reason_role?.api_key || "";
+  }
 
   applyTheme(s.theme);
   applySoundUI(s.sound_effects);
@@ -1821,7 +1891,9 @@ async function saveSettingsFromUI({ silent = false } = {}) {
     },
   };
   try {
+    const version = apiDraftVersion;
     const res = await api("/api/settings", { method: "PUT", body: payload });
+    savedDraftVersion = version;
     state.settings = res.settings;
     state.runtime = res.runtime;
     renderSettings();
@@ -1939,10 +2011,13 @@ function connectEvents() {
         state.liveFeed = [entry, ...state.liveFeed.filter((x) => x.id !== entry.id)].slice(0, 30);
         if (msg.data.stats) state.stats = msg.data.stats;
         if (!msg.data.from_cache && entry.source === "xuat_live") sfx.live();
-        renderWorkbench();
-        if (state.tab === "editor") {
-          scheduleLiveSync();
+        if (!liveFrame) {
+          liveFrame = requestAnimationFrame(() => {
+            liveFrame = 0;
+            renderWorkbench();
+          });
         }
+        scheduleLiveSync();
       }
     } else if (msg.type === "context_updated") {
       if (state.project && msg.data.project_id === state.project.id) {
@@ -2006,7 +2081,6 @@ function closeAllModals() {
 }
 
 async function downloadFile(url, fallbackName, btn = null) {
-  const prevText = btn ? btn.textContent : "";
   if (btn) btn.disabled = true;
   try {
     const resp = await fetch(url, {
@@ -2051,13 +2125,12 @@ async function downloadFile(url, fallbackName, btn = null) {
   } finally {
     if (btn) {
       btn.disabled = false;
-      btn.textContent = prevText;
     }
   }
 }
 
 async function openGameDir(dirPath) {
-  if (!dirPath || !dirPath.trim()) return;
+  if (!dirPath?.trim()) return toast("请填写游戏目录", "err");
   try {
     const res = await api("/api/projects/open", { method: "POST", body: { game_dir: dirPath.trim() } });
     const projRes = await api("/api/projects");
@@ -2199,7 +2272,15 @@ function openCmdPalette() {
 
 /* ── Event Bindings ────────────────────────────────────────────────── */
 
+function sharedReviewKey() {
+  const url = $("#api-rs-url").value.trim();
+  const trUrl = $("#api-tr-url").value.trim();
+  if (url && url.replace(/\/+$/, "") !== trUrl.replace(/\/+$/, "")) return "";
+  return $("#api-tr-key").value.trim();
+}
+
 function bindEvents() {
+  $("#settings-api-panel").addEventListener("input", () => ++apiDraftVersion);
   $$(".nav-item").forEach((btn) =>
     btn.addEventListener("click", () => {
       if (state.tab !== btn.dataset.tab) sfx.tap();
@@ -2242,18 +2323,23 @@ function bindEvents() {
   $("#wb-source-lang").addEventListener("change", async (e) => {
     if (!state.project) return;
     const prevLang = state.project.source_lang || "auto";
+    e.target.disabled = true;
     const source_lang = e.target.value;
     try {
       const res = await api(`/api/projects/${state.project.id}/source-lang`, {
         method: "PATCH",
         body: { source_lang },
       });
-      state.project = res.project;
+      if (state.project?.id !== res.project.id) return;
+      Object.assign(state.project, res.project);
+      if (res.sync_error) return toast("源语言已保存，插件未同步：" + res.sync_error, "err");
       sfx.save();
-      toast(`已将游戏源语言设为「${SOURCE_LANG_LABELS[source_lang] || source_lang}」并同步插件配置`);
+      toast(`源语言已改为${SOURCE_LANG_LABELS[source_lang] || source_lang}`);
     } catch (err) {
       e.target.value = prevLang;
       toast(err.message, "err");
+    } finally {
+      e.target.disabled = false;
     }
   });
 
@@ -2282,6 +2368,8 @@ function bindEvents() {
       state.settings = res.settings;
       if (fromSettings) flashInlineSaved("sound_effects");
     } catch (err) {
+      state.settings.sound_effects = !next;
+      applySoundUI(!next);
       toast(err.message, "err");
     }
   };
@@ -2323,7 +2411,6 @@ function bindEvents() {
   $("#chk-auto-sync").addEventListener("change", async (e) => {
     const enabled = Boolean(e.target.checked);
     sfx.toggle(enabled);
-    if (state.settings) state.settings.auto_sync_xuat = enabled;
     try {
       const res = await api("/api/settings", { method: "PUT", body: { auto_sync_xuat: enabled } });
       state.settings = res.settings;
@@ -2352,7 +2439,6 @@ function bindEvents() {
   $("#chk-overlay-show-original")?.addEventListener("change", async (e) => {
     const enabled = Boolean(e.target.checked);
     sfx.toggle(enabled);
-    if (state.settings) state.settings.overlay_show_original = enabled;
     try {
       const res = await api("/api/settings", { method: "PUT", body: { overlay_show_original: enabled } });
       state.settings = res.settings;
@@ -2404,8 +2490,13 @@ function bindEvents() {
     applyTheme(next);
     sfx.toggle(next === "light");
     if (state.settings) {
-      state.settings.theme = next;
-      await api("/api/settings", { method: "PUT", body: { theme: next } }).catch(() => {});
+      try {
+        const res = await api("/api/settings", { method: "PUT", body: { theme: next } });
+        state.settings = res.settings;
+      } catch (err) {
+        applyTheme(state.settings.theme);
+        toast(err.message, "err");
+      }
     }
   });
 
@@ -2423,8 +2514,8 @@ function bindEvents() {
       await api("/api/tasks/cancel", { method: "POST" });
       const cur = await api("/api/tasks/current");
       applyTaskState(cur.task);
-    } catch {
-      applyTaskState(null);
+    } catch (err) {
+      toast("停止任务失败：" + err.message, "err");
     } finally {
       btn.disabled = false;
       btn.textContent = "停止";
@@ -2442,6 +2533,14 @@ function bindEvents() {
     e.stopPropagation();
     sfx.tap();
     moreMenu.hidden = !moreMenu.hidden;
+    if (!moreMenu.hidden) {
+      moreMenu.style.transform = "";
+      const bounds = moreMenu.getBoundingClientRect();
+      const dx = Math.max(8 - bounds.left, Math.min(0, innerWidth - bounds.right - 8));
+      const dy = bounds.bottom > innerHeight && bounds.top > bounds.height + 48
+        ? -bounds.height - moreBtn.offsetHeight - 8 : 0;
+      moreMenu.style.transform = `translate(${dx}px,${dy}px)`;
+    }
     moreBtn.setAttribute("aria-expanded", String(!moreMenu.hidden));
   });
   moreMenu.addEventListener("click", (e) => {
@@ -2453,6 +2552,7 @@ function bindEvents() {
   // Workbench actions
   $("#btn-auto-localize").addEventListener("click", async () => {
     if (!state.project) return;
+    if (state.project.is_unity === false) return toast("请选择 Unity 游戏目录", "err");
     try {
       const noReason = Boolean(state.settings?.disable_reasoning);
       const res = await api(`/api/projects/${state.project.id}/tasks/auto`, {
@@ -2487,6 +2587,7 @@ function bindEvents() {
 
   $("#btn-launch-game").addEventListener("click", async () => {
     if (!state.project) return;
+    if (state.project.is_unity === false) return toast("请选择 Unity 游戏目录", "err");
     const btn = $("#btn-launch-game");
     const prevText = btn.textContent;
     btn.disabled = true;
@@ -2521,7 +2622,7 @@ function bindEvents() {
   const runClearRecords = async (rescan) => {
     if (!state.project) return;
     const clear_game_dict = Boolean($("#clear-game-dict")?.checked);
-    const clear_context = Boolean($("#clear-context")?.checked);
+    const clear_context = !$("#clear-context-wrap").hidden && $("#clear-context").checked;
     try {
       const res = await api(`/api/projects/${state.project.id}/clear`, {
         method: "POST",
@@ -2631,7 +2732,9 @@ function bindEvents() {
     const file = e.target.files?.[0];
     if (!file || !state.project) return;
     try {
+      const pid = state.project.id;
       const raw = await file.text();
+      if (state.project?.id !== pid) return toast("项目已切换，请重新选择工程包", "err");
       const bundle = JSON.parse(raw);
       const res = await api(`/api/projects/${state.project.id}/import-bundle`, {
         method: "POST",
@@ -2764,7 +2867,7 @@ function bindEvents() {
       toast(err.message, "err");
     } finally {
       btn.disabled = false;
-      btn.textContent = "扫描安全文本";
+      btn.textContent = "扫描静态文本";
     }
   });
 
@@ -2782,8 +2885,14 @@ function bindEvents() {
 
   const startTranslate = async () => {
     if (!state.project) return;
+    const pid = state.project.id;
     try {
-      const res = await api(`/api/projects/${state.project.id}/tasks/translate`, {
+      if (state.stats?.total && !state.stats.pending && !state.stats.failed) {
+        const { stats } = await api(`/api/projects/${pid}/entries?limit=1`);
+        if (state.project?.id !== pid) return;
+        if (stats.total && !stats.pending && !stats.failed) return toast("当前没有待翻译或失败的词条");
+      }
+      const res = await api(`/api/projects/${pid}/tasks/translate`, {
         method: "POST",
         body: { include_failed: true },
       });
@@ -2857,7 +2966,7 @@ function bindEvents() {
   $("#btn-confirm-import").addEventListener("click", async () => {
     if (!state.project) return;
     const content = $("#import-textarea").value;
-    if (!content.trim()) return;
+    if (!content.trim()) return toast("请填写要导入的内容", "err");
     try {
       const res = await api(`/api/projects/${state.project.id}/import-text`, {
         method: "POST",
@@ -3188,7 +3297,7 @@ function bindEvents() {
           body: {
             role,
             base_url: $(urlSel).value.trim() || (role === "reason" ? $("#api-tr-url").value.trim() : ""),
-            api_key: $(keySel).value.trim() || (role === "reason" ? $("#api-tr-key").value.trim() : ""),
+            api_key: $(keySel).value.trim() || (role === "reason" ? sharedReviewKey() : ""),
           },
         });
         const models = res.models || [];
@@ -3237,8 +3346,8 @@ function bindEvents() {
               const res = await api("/api/settings", {
                 method: "PUT",
                 body: {
-                  translate_role: { ...(state.settings?.translate_role || {}), mode: val },
-                  reason_role: { ...(state.settings?.reason_role || {}), mode: val },
+                  translate_role: { mode: val },
+                  reason_role: { mode: val },
                 },
               });
               state.settings = res.settings;
@@ -3247,6 +3356,7 @@ function bindEvents() {
               showReloadBanner(false);
               flashInlineSaved("mode");
             } catch (err) {
+              renderSettings();
               toast(err.message, "err");
             }
           }
@@ -3263,6 +3373,7 @@ function bindEvents() {
                 showReloadBanner(true, "硬件加速模式已更改，旧进程已停止，点击立即重载生效");
               }
             } catch (err) {
+              renderSettings();
               toast(err.message, "err");
             }
           }
@@ -3273,6 +3384,7 @@ function bindEvents() {
               state.settings = res.settings;
               flashInlineSaved("quote_style");
             } catch (err) {
+              renderSettings();
               toast(err.message, "err");
             }
           }
@@ -3284,6 +3396,7 @@ function bindEvents() {
               state.settings = res.settings;
               flashInlineSaved("theme");
             } catch (err) {
+              renderSettings();
               toast(err.message, "err");
             }
           }
@@ -3502,7 +3615,7 @@ function bindEvents() {
           role: "reason",
           base_url: rsUrl || $("#api-tr-url").value.trim(),
           model: rsModel || $("#api-tr-model").value.trim(),
-          api_key: rsKey || $("#api-tr-key").value.trim(),
+          api_key: rsKey || sharedReviewKey(),
         },
       });
       const saved = await saveSettingsFromUI({ silent: true });
@@ -3531,7 +3644,19 @@ function bindEvents() {
   });
 
   document.addEventListener("keydown", (e) => {
+    const dialog = document.querySelector(".modal-backdrop:not([hidden])");
+    if (dialog && e.key === "Tab") {
+      const items = [...dialog.querySelectorAll("input,textarea,select,button,a[href],[tabindex='0']")]
+        .filter(el => !el.disabled && el.getClientRects().length);
+      const edge = e.shiftKey ? items[0] : items.at(-1);
+      if (document.activeElement === edge || !dialog.contains(document.activeElement)) {
+        e.preventDefault();
+        (e.shiftKey ? items.at(-1) : items[0])?.focus();
+      }
+      return;
+    }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      if (dialog) { e.preventDefault(); return; }
       e.preventDefault();
       openCmdPalette();
     } else if (e.key === "Escape") {

@@ -378,6 +378,12 @@ def _should_prefer_unity6_os_fallback(profile: GameFontProfile) -> bool:
     return (6000, 0, 0) <= ver < (6000, 3, 0) and profile.supports_os_create_font
 
 
+def _needs_legacy_bundle(profile: GameFontProfile) -> bool:
+    if profile.unity_tuple and profile.unity_tuple[0] >= 2020:
+        return False
+    return profile.tmp_schema != "modern_110"
+
+
 def _sync_fonts_and_guard(
     game_dir: Path,
     game_info: GameInfo,
@@ -387,10 +393,10 @@ def _sync_fonts_and_guard(
     runtime_type: str,
     font_id: str,
     paths: dict[str, Path],
-) -> tuple[str, str, str, list[str], list[str]]:
+) -> tuple[str, str, str, list[str], list[str], GameFontProfile]:
     """Deploy/upgrade fonts, legacy SDF pack, and UL10nForge.FontGuard into `game_dir`.
 
-    Returns `(fallback_tmp_rel, override_ugui_font, bundle_name, written_files, created_files)`.
+    Returns `(fallback_tmp_rel, override_ugui_font, bundle_name, written_files, created_files, profile)`.
     """
     written: list[str] = []
     created: list[str] = []
@@ -413,7 +419,7 @@ def _sync_fonts_and_guard(
     fallback_bundle_rel = ""
     use_u6_os = _should_prefer_unity6_os_fallback(profile)
     src_mtime = bundle_src.stat().st_mtime if (bundle_src is not None and bundle_src.is_file()) else 0.0
-    cur_stamp = font_stamp_signature(
+    cur_stamp = "107:" + font_stamp_signature(
         font_id=font_opt.id,
         bundle_name=bundle_src.name if (bundle_src is not None and bundle_src.is_file()) else "",
         tmp_schema=profile.tmp_schema,
@@ -431,8 +437,8 @@ def _sync_fonts_and_guard(
             ensure_dual_schema_bundle(
                 bundle_src,
                 bundle_dst,
-                target_assembly=profile.tmp_assembly,
-                require_legacy_schema=(profile.tmp_schema != "modern_110"),
+                target_assembly=profile.tmp_assembly if _needs_legacy_bundle(profile) else "",
+                require_legacy_schema=_needs_legacy_bundle(profile),
             )
         rel = bundle_dst.relative_to(game_dir).as_posix()
         written.append(rel)
@@ -559,6 +565,7 @@ def deploy_hook(
     source_lang: str = "auto",
     font_id: str = DEFAULT_FONT_ID,
     live_concurrency: int = 8,
+    previous_manifest: dict[str, Any] | None = None,
 ) -> DeployResult:
     """Deploy BepInEx/MelonLoader + XUAT + Chinese Font fallback into a Unity game directory."""
     game_dir = Path(game_info.game_dir).resolve()
@@ -697,11 +704,18 @@ def deploy_hook(
     written_files.append(rel_cfg)
     if not cfg_existed:
         created_files.append(rel_cfg)
-    created_files.append(paths["curated_file"].relative_to(game_dir).as_posix())
+    if not paths["curated_file"].exists():
+        created_files.append(paths["curated_file"].relative_to(game_dir).as_posix())
 
     unique_files = list(dict.fromkeys(written_files))
+    # Standalone callers can reuse the same detection result. AppServices
+    # supplies the persisted manifest when creating a new detection result.
+    previous = previous_manifest or getattr(game_info, "_deployment", {})
+    if previous.get("loader") == chosen_loader and previous.get("root") in (None, str(game_dir)):
+        created_files.extend(previous.get("created_files") or [])
     unique_created = list(dict.fromkeys(created_files))
     manifest = {
+        "root": str(game_dir),
         "loader": chosen_loader,
         "runtime_type": runtime_type,
         "arch": arch,
@@ -712,6 +726,7 @@ def deploy_hook(
         "files": unique_files,
         "created_files": unique_created,
     }
+    game_info._deployment = manifest
     return DeployResult(
         loader=chosen_loader,
         runtime_type=runtime_type,
@@ -736,8 +751,10 @@ def refresh_hook_config(
     preexisting_loader: bool = False,
     font_id: str = DEFAULT_FONT_ID,
     live_concurrency: int = 8,
+    manifest: dict[str, Any] | None = None,
 ) -> None:
-    """Fast (<2ms) self-healing config refresh called before launching an already-deployed game.
+    """Refresh deployed files and track new files for uninstall.
+    Self-healing config refresh called before launching an already-deployed game.
 
     Ensures AutoTranslatorConfig.ini reflects the latest safe IL2CPP/Unity-version rules and
     patches BepInEx.cfg (when managed by UL10nForge) to keep UnityLogListening=false.
@@ -752,6 +769,8 @@ def refresh_hook_config(
     paths = get_xuat_paths(game_dir, chosen_loader)
     paths["translation_dir"].mkdir(parents=True, exist_ok=True)
     paths["config"].parent.mkdir(parents=True, exist_ok=True)
+    created = [paths[k].relative_to(game_dir).as_posix() for k in ("config", "auto_file")
+               if not paths[k].exists()]
     if not paths["auto_file"].exists():
         paths["auto_file"].write_text("", encoding="utf-8", newline="\n")
 
@@ -785,6 +804,7 @@ def refresh_hook_config(
             except OSError:
                 pass
         else:
+            created.append(bep_cfg.relative_to(game_dir).as_posix())
             bep_cfg.write_text(_safe_bepinex_cfg_text(), encoding="utf-8", newline="\n")
 
     has_fast_ep, _w_ep, _c_ep = _sync_fast_endpoint_dll(game_dir, app_root, chosen_loader)
@@ -803,6 +823,11 @@ def refresh_hook_config(
         use_fast_endpoint=has_fast_ep,
     )
     paths["config"].write_text(cfg_text, encoding="utf-8", newline="\n")
+    if manifest is None:
+        manifest = getattr(game_info, "_deployment", None)
+    if manifest and manifest.get("loader") == chosen_loader:
+        owned = manifest.get("created_files") or []
+        manifest["created_files"] = list(dict.fromkeys([*owned, *created, *_c_f, *_c_ep]))
 
 
 def _prune_empty_parents(start: Path, stop_root: Path) -> None:
@@ -826,111 +851,30 @@ def uninstall_hook(game_dir: str | Path, manifest: dict[str, Any] | None) -> int
     removed = 0
     touched_dirs: set[Path] = set()
 
-    files_to_remove: list[str] = []
-    if manifest:
-        if manifest.get("preexisting_loader") and isinstance(manifest.get("created_files"), list):
-            files_to_remove = list(manifest["created_files"])
-        elif isinstance(manifest.get("files"), list):
-            files_to_remove = list(manifest["files"]) + list(manifest.get("created_files") or [])
-
-    for rel in dict.fromkeys(files_to_remove):
-        target = (root / rel).resolve()
-        if not target.is_relative_to(root):
+    if not manifest or manifest.get("root") not in (None, str(root)):
+        return 0
+    owned = manifest.get("created_files")
+    if not isinstance(owned, list):
+        return 0
+    failures = []
+    for rel in dict.fromkeys(name for name in owned if isinstance(name, str)):
+        path = Path(rel)
+        if path.anchor or ".." in path.parts or ":" in rel:
             continue
-        if target.is_file():
-            try:
-                target.unlink()
-                removed += 1
-                touched_dirs.add(target.parent)
-            except OSError:
-                pass
-
-    loader = (manifest or {}).get("loader", "bepinex")
-    paths = get_xuat_paths(root, loader)
-    if paths["curated_file"].is_file():
+        target = root / path
         try:
-            paths["curated_file"].unlink()
+            # Never traverse a link or junction, even if it leads back inside the game.
+            if target.resolve() != target or not target.is_file():
+                continue
+            target.unlink()
             removed += 1
-            touched_dirs.add(paths["curated_file"].parent)
-        except OSError:
-            pass
-
-    # Always remove UL10nForge.FontGuard & UL10nForgeTranslate artifacts even if added later via refresh_hook_config
-    for fg_cleanup in (
-        root / "BepInEx" / "plugins" / "UL10nForge.FontGuard",
-        root / "BepInEx" / "plugins" / "XUnity.AutoTranslator" / "Translators" / "UL10nForgeTranslate.dll",
-        root / "BepInEx" / "config" / "ul10n_fontguard.ini",
-        root / "Mods" / "UL10nForge.FontGuard.Melon.dll",
-        root / "UserLibs" / "Translators" / "UL10nForgeTranslate.dll",
-        root / "AutoTranslator" / "ul10n_fontguard.ini",
-        paths["font_dir"] / "ul10n_legacy_sdf.dat",
-        paths["font_dir"] / ".ul10n_font_stamp",
-    ):
-        if fg_cleanup.is_file():
-            try:
-                fg_cleanup.unlink()
-                removed += 1
-                touched_dirs.add(fg_cleanup.parent)
-            except OSError:
-                pass
-        elif fg_cleanup.is_dir():
-            shutil.rmtree(fg_cleanup, ignore_errors=True)
-            touched_dirs.add(fg_cleanup.parent)
-
-    if not (manifest or {}).get("preexisting_loader"):
-        bep_plugins = root / "BepInEx" / "plugins"
-        other_plugins = []
-        if bep_plugins.is_dir():
-            for p in bep_plugins.rglob("*.dll"):
-                low_p = str(p).casefold()
-                if "xunity" not in low_p and "extinject" not in low_p and "ul10nforge" not in low_p:
-                    other_plugins.append(p)
-        if not other_plugins:
-            for cache_sub in (
-                root / "BepInEx" / "cache",
-                root / "BepInEx" / "LogOutput.log",
-                root / "BepInEx" / "LogOutput.prev.log",
-                root / "BepInEx" / "config" / "BepInEx.cfg",
-                root / "BepInEx" / "Translation",
-            ):
-                if cache_sub.is_file():
-                    try:
-                        cache_sub.unlink()
-                        removed += 1
-                    except OSError:
-                        pass
-                elif cache_sub.is_dir():
-                    shutil.rmtree(cache_sub, ignore_errors=True)
-        ml_mods = root / "Mods"
-        other_ml_mods = [
-            p for p in (ml_mods.rglob("*.dll") if ml_mods.is_dir() else [])
-            if "xunity" not in str(p).casefold() and "ul10nforge" not in str(p).casefold()
-        ]
-        if not other_ml_mods:
-            for ml_sub in (
-                root / "MelonLoader" / "Latest.log",
-                root / "MelonLoader" / "Latest.prev.log",
-                root / "MelonLoader" / "Il2CppAssemblies",
-                root / "AutoTranslator" / "Translation",
-            ):
-                if ml_sub.is_file():
-                    try:
-                        ml_sub.unlink()
-                        removed += 1
-                    except OSError:
-                        pass
-                elif ml_sub.is_dir():
-                    shutil.rmtree(ml_sub, ignore_errors=True)
-
-    for d in sorted(touched_dirs, key=lambda p: len(p.parts), reverse=True):
-        _prune_empty_parents(d, root)
-    for top in ("BepInEx", "dotnet", "MelonLoader", "Mods", "UserLibs", "AutoTranslator"):
-        top_dir = root / top
-        if top_dir.is_dir():
-            for sub in sorted(top_dir.rglob("*"), key=lambda p: len(p.parts), reverse=True):
-                if sub.is_dir():
-                    _prune_empty_parents(sub, root)
-            _prune_empty_parents(top_dir, root)
+            touched_dirs.add(target.parent)
+        except (OSError, RuntimeError):
+            failures.append(rel)
+    for directory in sorted(touched_dirs, key=lambda p: len(p.parts), reverse=True):
+        _prune_empty_parents(directory, root)
+    if failures:
+        raise OSError(f"有 {len(failures)} 个文件无法移除，请关闭游戏后重试：{failures[0]}")
     return removed
 
 
@@ -992,8 +936,8 @@ def build_standalone_patch_zip(
             ensure_dual_schema_bundle(
                 bundle_src,
                 staged_bundle,
-                target_assembly=profile.tmp_assembly,
-                require_legacy_schema=(profile.tmp_schema != "modern_110"),
+                target_assembly=profile.tmp_assembly if _needs_legacy_bundle(profile) else "",
+                require_legacy_schema=_needs_legacy_bundle(profile),
             )
             rel = f"{font_prefix}/{bundle_name}"
             out_zf.write(staged_bundle, arcname=rel)

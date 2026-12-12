@@ -83,6 +83,7 @@ class AppServices:
             self.app_root,
             on_status_change=lambda _: self.bus.publish("runtime_status", self.runtime_status()),
         )
+        self._closed = threading.Event()
         self._store_lock = threading.RLock()
         self._project_stores: dict[str, ProjectStore] = {}
         self.active_project_id: str | None = None
@@ -91,8 +92,6 @@ class AppServices:
         # Live-first priority preemption + Singleflight dedup for concurrent in-game XUAT requests
         self._live_cond = threading.Condition()
         self._live_active_count = 0
-        self._inflight_lock = threading.Lock()
-        self._inflight_live: dict[tuple[str, str], threading.Event] = {}
         self._sync_lock = threading.Lock()
         self._sync_timers: dict[str, threading.Timer] = {}
         self._live_dirty_projects: set[str] = set()
@@ -130,24 +129,6 @@ class AppServices:
                 if cancel and cancel.is_set():
                     return
                 self._live_cond.wait(timeout=timeout)
-
-    def acquire_singleflight(self, key: tuple[str, str]) -> tuple[bool, threading.Event]:
-        """Return `(is_leader, event)` so identical concurrent live strings share 1 LLM call."""
-        with self._inflight_lock:
-            existing = self._inflight_live.get(key)
-            if existing is not None:
-                return False, existing
-            evt = threading.Event()
-            self._inflight_live[key] = evt
-            return True, evt
-
-    def release_singleflight(self, key: tuple[str, str], evt: threading.Event) -> None:
-        with self._inflight_lock:
-            if self._inflight_live.get(key) is evt:
-                self._inflight_live.pop(key, None)
-        evt.set()
-
-    # ── Compiled Glossary & O(1) Live Entry Hot Cache ─────────────────────
 
     def get_live_translation_bundle(
         self, project_id: str
@@ -419,6 +400,15 @@ class AppServices:
             raise RuntimeError("该项目当前有后台任务正在运行，请先暂停任务后再移除。")
         self.invalidate_translation_cache(pid)
         self.invalidate_entry_cache(pid)
+        with self._live_cache_lock:
+            self._live_recent_lines.pop(pid, None)
+            self._legacy_tmp_cache.pop(pid, None)
+        with self._sync_lock:
+            self._live_dirty_projects.discard(pid)
+            timer = self._sync_timers.pop(pid, None)
+            if timer:
+                timer.cancel()
+            self._export_locks.pop(pid, None)
         with self._store_lock:
             st = self._project_stores.pop(pid, None)
             if st is not None:
@@ -660,7 +650,7 @@ class AppServices:
             self._sync_timers[project_id] = t
             t.start()
 
-    def _publish_entry_update(self, project_id: str, entry: Entry, *, from_cache: bool = True) -> None:
+    def _publish_entry_update(self, project_id: str, entry: Entry, *, from_cache: bool = True, max_stale_sec: float = 0.0) -> None:
         self.put_cached_entry(project_id, entry)
         store = self.project_store(project_id)
         self.bus.publish(
@@ -668,7 +658,7 @@ class AppServices:
             {
                 "project_id": project_id,
                 "entry": entry.to_dict(),
-                "stats": store.stats(),
+                "stats": store.stats(max_stale_sec=max_stale_sec),
                 "from_cache": from_cache,
             },
         )
@@ -703,6 +693,7 @@ class AppServices:
             translation=tr,
             status=new_status,
             locked=bool(tr.strip()),
+            review_level="",
             quality_note="",
             review_reason="",
         )
@@ -965,6 +956,7 @@ class AppServices:
         cfg = self.settings()
         eff_src_lang = self.resolve_effective_source_lang(project)
         live_conc = cfg.cloud_concurrency if cfg.translate_role.mode == "api" else cfg.local_concurrency
+        store = self.project_store(project_id)
         result = deploy_hook(
             info,
             app_root=self.app_root,
@@ -975,8 +967,8 @@ class AppServices:
             source_lang=eff_src_lang,
             font_id=cfg.font_id,
             live_concurrency=live_conc,
+            previous_manifest=store.get_kv("hook_manifest"),
         )
-        store = self.project_store(project_id)
         store.set_kv("hook_manifest", result.manifest)
         self.global_store.set_hook_deployed(project_id, True, loader=result.loader)
         self.export_xuat_to_game(project_id)
@@ -1006,10 +998,14 @@ class AppServices:
             loader=project.loader,
             target_lang=cfg.target_lang,
             source_lang=eff_src_lang,
+            manifest=manifest,
             preexisting_loader=bool(manifest.get("preexisting_loader", False)),
             font_id=cfg.font_id,
             live_concurrency=live_conc,
         )
+
+        if manifest:
+            self.project_store(project_id).set_kv("hook_manifest", manifest)
 
     def uninstall_project_hook(self, project_id: str) -> dict[str, Any]:
         project = self.global_store.get_project(project_id)
@@ -1017,7 +1013,18 @@ class AppServices:
             raise FileNotFoundError("未找到该项目")
         store = self.project_store(project_id)
         manifest = store.get_kv("hook_manifest")
-        removed = uninstall_hook(project.game_dir, manifest)
+        if not manifest or not isinstance(manifest.get("created_files"), list):
+            raise RuntimeError("缺少本工具的部署清单，已保留游戏目录中的文件")
+        if manifest.get("root") not in (None, str(Path(project.game_dir).resolve())):
+            raise RuntimeError("部署清单与游戏目录不匹配，已保留所有文件和部署记录")
+        with self._sync_lock:
+            self._live_dirty_projects.discard(project_id)
+            timer = self._sync_timers.pop(project_id, None)
+            if timer:
+                timer.cancel()
+            lock = self._export_locks.setdefault(project_id, threading.Lock())
+        with lock:
+            removed = uninstall_hook(project.game_dir, manifest)
         store.set_kv("hook_manifest", None)
         self.global_store.set_hook_deployed(project_id, False)
         return {"removed_files": removed}
@@ -1048,6 +1055,9 @@ class AppServices:
         return zip_bytes, f"{safe_name}_中文离线补丁.zip"
 
     def shutdown(self) -> None:
+        if self._closed.is_set():
+            return
+        self._closed.set()
         with self._sync_lock:
             for t in self._sync_timers.values():
                 t.cancel()

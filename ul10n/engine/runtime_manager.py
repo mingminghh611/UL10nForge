@@ -360,8 +360,8 @@ class LlamaRuntimeManager:
                 base_url,
                 api_key,
                 model,
-                timeout=(35.0 if is_live_api else (25.0 if live else 90.0)),
-                max_retries=(2 if is_live_api else (1 if live else None)),
+                timeout=(12.0 if is_live_api else (16.0 if live else 90.0)),
+                max_retries=(0 if live else None),
                 max_concurrency=eff_conc,
             )
             setattr(client, "_pooled", True)
@@ -687,8 +687,15 @@ class LlamaRuntimeManager:
             self._terminate_proc_safely(srv.process)
         self._emit_status()
 
+    def stop_models(self) -> None:
+        """Unload both roles without disposing the supervisor or Windows job."""
+        for role in ("translate", "reason"):
+            self.stop_role(role)
+
     def stop_all(self) -> None:
         self._stop_reaper.set()
+        if self._reaper_thread is not threading.current_thread():
+            self._reaper_thread.join(timeout=2)
         with self._lock:
             roles = list(set(self._servers.keys()) | set(self._spawning_procs.keys()) | {"translate", "reason"})
             leftover_clients = list(self._client_pool.values())

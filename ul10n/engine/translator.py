@@ -131,7 +131,7 @@ def build_translation_messages(
             has_ref = False
             if not minimal_mode:
                 if context.is_ready:
-                    ctx_parts = [p.strip() for p in (context.genre, context.setting, context.style) if p and p.strip()]
+                    ctx_parts = [p.strip()[:96] for p in (context.genre, context.setting, context.style) if p and p.strip()]
                     if ctx_parts:
                         lines.append("背景：" + " / ".join(ctx_parts))
                         has_ref = True
@@ -180,7 +180,7 @@ def build_translation_messages(
             context.style,
             (context.summary[:60] if context.summary else ""),
         ]
-        ctx_str = " / ".join(b for b in ctx_bits if b)
+        ctx_str = " / ".join(b[:96] for b in ctx_bits if b)
         if ctx_str:
             sys_lines.append("语境：" + ctx_str)
         if context.notes:
@@ -228,7 +228,7 @@ def _build_cloud_batch_messages(
             context.style,
             (context.summary[:60] if context.summary else ""),
         ]
-        ctx_str = " / ".join(b for b in ctx_bits if b)
+        ctx_str = " / ".join(b[:96] for b in ctx_bits if b)
         if ctx_str:
             sys_lines.append("语境：" + ctx_str)
         if context.notes:
@@ -459,7 +459,8 @@ class TranslationPipeline:
                 review_reason="" if force_retranslate else None,
                 preserve_locked=not force_retranslate,
             )
-            self._maybe_store_memory(original, candidate, matcher)
+            if entry.translation == candidate and not entry.locked:
+                self._maybe_store_memory(original, candidate, matcher)
             return TranslationOutcome(entry, candidate, from_cache=False, ok=True)
 
         note = last_check.note if last_check else "翻译未通过质量检查"
@@ -484,6 +485,7 @@ class TranslationPipeline:
         glossary: list[GlossaryItem] | None = None,
         glossary_matcher: GlossaryMatcher | None = None,
         exclusion_matcher: ExclusionMatcher | None = None,
+        live: bool = False,
         max_items_per_batch: int = 15,
         max_chars_per_batch: int = 1600,
         max_workers: int = 1,
@@ -613,6 +615,8 @@ class TranslationPipeline:
                 res = client.chat(messages, temperature=base_temp, max_tokens=batch_max_tokens)
                 parsed = extract_json_object(res.content)
             except Exception:
+                if live:
+                    raise
                 parsed = None
 
             for idx, (e, (_msrc, outer_tags, frozen_tokens)) in enumerate(zip(chunk, masked_pack), start=1):
@@ -638,11 +642,19 @@ class TranslationPipeline:
                             review_reason="" if force_retranslate else None,
                             preserve_locked=not force_retranslate,
                         )
-                        self._maybe_store_memory(e.original, candidate, matcher)
+                        if upd.translation == candidate and not upd.locked:
+                            self._maybe_store_memory(e.original, candidate, matcher)
                         _record(TranslationOutcome(upd, candidate, from_cache=False, ok=True))
                         continue
 
                 # Strict per-item fallback guarantees zero dropped or corrupted entries
+                if live:
+                    note = "批量响应缺失或译文未通过检查"
+                    upd = self.project_store.upsert_entry(
+                        e.original, "", status=STATUS_FAILED, source=e.source, quality_note=note,
+                    )
+                    _record(TranslationOutcome(upd, e.original, from_cache=False, ok=False, note=note))
+                    continue
                 oc = self.translate_one(
                     e.original,
                     client,

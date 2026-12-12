@@ -66,7 +66,6 @@ namespace UL10nForge.Endpoint
             {
                 throw new EndpointInitializationException("Invalid [UL10nForge] Url: " + ex.Message);
             }
-            context.DisableCertificateChecksFor(uri.Host);
             try
             {
                 context.SetTranslationDelay(_delaySeconds);
@@ -81,11 +80,6 @@ namespace UL10nForge.Endpoint
             // Eliminate TCP Nagle (40-200ms), HTTP 100-Continue extra RTT, and .NET's 2-conn loopback cap
             try
             {
-                ServicePointManager.Expect100Continue = false;
-                if (ServicePointManager.DefaultConnectionLimit < 32)
-                {
-                    ServicePointManager.DefaultConnectionLimit = 32;
-                }
                 ServicePoint sp = ServicePointManager.FindServicePoint(uri);
                 if (sp != null)
                 {
@@ -126,31 +120,10 @@ namespace UL10nForge.Endpoint
             int expectLen = (expected != null && expected.Length > 0) ? expected.Length : 1;
 
             string[] parsed = DecodeTranslationsJson(data);
-            if (parsed == null)
+            if (parsed == null || parsed.Length != expectLen)
             {
-                string trimmed = data.TrimStart();
-                // NEVER write raw JSON error objects or HTML error pages into game UI / translation cache!
-                if (expectLen == 1 && !trimmed.StartsWith("{", StringComparison.Ordinal)
-                    && !trimmed.StartsWith("[", StringComparison.Ordinal)
-                    && !trimmed.StartsWith("<", StringComparison.Ordinal))
-                {
-                    context.Complete(data);
-                    return;
-                }
-                context.Fail("Malformed JSON response from UL10nForge server.");
+                context.Fail("Invalid translation response or item count.");
                 return;
-            }
-
-            if (parsed.Length != expectLen)
-            {
-                // Pad or trim safely using originals so XUnity never enters 60s HasBatchLogicFailed penalty
-                string[] fixedArr = new string[expectLen];
-                for (int i = 0; i < expectLen; i++)
-                {
-                    string fb = (expected != null && i < expected.Length) ? (expected[i] ?? "") : "";
-                    fixedArr[i] = (i < parsed.Length && !string.IsNullOrEmpty(parsed[i])) ? parsed[i] : fb;
-                }
-                parsed = fixedArr;
             }
 
             if (expectLen == 1)
@@ -220,35 +193,34 @@ namespace UL10nForge.Endpoint
             sb.Append('"');
         }
 
+        private static bool Consume(string data, ref int pos, string token)
+        {
+            while (pos < data.Length && char.IsWhiteSpace(data[pos])) pos++;
+            if (pos + token.Length > data.Length ||
+                string.CompareOrdinal(data, pos, token, 0, token.Length) != 0) return false;
+            pos += token.Length;
+            return true;
+        }
+
         private static string[] DecodeTranslationsJson(string json)
         {
             if (string.IsNullOrEmpty(json)) return null;
-            int keyPos = json.IndexOf("\"translations\"", StringComparison.Ordinal);
-            if (keyPos < 0) return null;
-            int arrStart = json.IndexOf('[', keyPos + 14);
-            if (arrStart < 0) return null;
-
-            List<string> items = new List<string>();
-            int i = arrStart + 1;
+            int i = 0;
             int n = json.Length;
+            if (json[0] == '\uFEFF') i++;
+            if (!Consume(json, ref i, "{") || !Consume(json, ref i, "\"translations\"") ||
+                !Consume(json, ref i, ":") || !Consume(json, ref i, "[")) return null;
+            List<string> items = new List<string>();
             while (i < n)
             {
-                while (i < n && (json[i] == ' ' || json[i] == '\t' || json[i] == '\r' || json[i] == '\n' || json[i] == ','))
+                if (Consume(json, ref i, "]"))
                 {
-                    i++;
-                }
-                if (i >= n) return null;
-                if (json[i] == ']')
-                {
+                    if (!Consume(json, ref i, "}") || json.Substring(i).Trim().Length != 0) return null;
                     return items.ToArray();
                 }
-                if (i + 4 <= n && string.Compare(json, i, "null", 0, 4, StringComparison.Ordinal) == 0)
-                {
-                    items.Add("");
-                    i += 4;
-                    continue;
-                }
-                if (json[i] != '"')
+                if (items.Count > 0 && !Consume(json, ref i, ",")) return null;
+                if (!Consume(json, ref i, "")) return null;
+                if (i >= n || json[i] != '"')
                 {
                     return null;
                 }
@@ -263,6 +235,7 @@ namespace UL10nForge.Endpoint
                         closed = true;
                         break;
                     }
+                    if (c < 0x20) return null;
                     if (c == '\\' && i < n)
                     {
                         char esc = json[i++];
@@ -278,15 +251,16 @@ namespace UL10nForge.Endpoint
                         {
                             string hex = json.Substring(i, 4);
                             int code;
-                            if (int.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out code))
+                            if (int.TryParse(hex, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out code))
                             {
                                 sb.Append((char)code);
                                 i += 4;
                             }
+                            else return null;
                         }
                         else
                         {
-                            sb.Append(esc);
+                            return null;
                         }
                     }
                     else

@@ -9,6 +9,7 @@ import ssl
 import threading
 import time
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
@@ -513,6 +514,7 @@ class LLMClient:
         self.is_loopback = _is_loopback(self.url)
         self.is_cloud = not self.is_loopback
         self.max_retries = (3 if self.is_cloud else 2) if max_retries is None else max_retries
+        self._budget = threading.local()
         self._usage_lock = threading.Lock()
         self._client_lock = threading.Lock()
         self._compat_lock = threading.Lock()
@@ -593,7 +595,14 @@ class LLMClient:
     ) -> tuple[httpx.Response, dict[str, Any]]:
         """Send POST and auto-adapt HTTP 400 parameter incompatibilities (Kimi fixed temp / thinking / max_completion_tokens)."""
         cur_payload = dict(payload)
-        resp = cli.post(self.url, headers=headers, json=cur_payload)
+
+        def send():
+            remaining = self._remaining()
+            if remaining is not None and remaining < self.timeout:
+                return cli.post(self.url, headers=headers, json=cur_payload, timeout=remaining)
+            return cli.post(self.url, headers=headers, json=cur_payload)
+
+        resp = send()
         if resp.status_code != 400:
             return resp, cur_payload
 
@@ -667,9 +676,28 @@ class LLMClient:
 
             if not mutated:
                 break
-            resp = cli.post(self.url, headers=headers, json=cur_payload)
+            resp = send()
 
         return resp, cur_payload
+
+    @contextmanager
+    def deadline(self, expires: float):
+        """Share one monotonic deadline across queueing, retries and quality passes."""
+        prior = getattr(self._budget, "expires", None)
+        self._budget.expires = expires
+        try:
+            yield
+        finally:
+            self._budget.expires = prior
+
+    def _remaining(self) -> float | None:
+        expires = getattr(self._budget, "expires", None)
+        if expires is None:
+            return None
+        remaining = expires - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("实时翻译等待超时")
+        return remaining
 
     def chat(
         self,
@@ -679,14 +707,15 @@ class LLMClient:
         max_tokens: int = 1024,
         extra: dict[str, Any] | None = None,
     ) -> ChatResult:
-        if self._semaphore is not None:
-            with self._semaphore:
-                return self._chat_unlocked(
-                    messages, temperature=temperature, max_tokens=max_tokens, extra=extra
-                )
-        return self._chat_unlocked(
-            messages, temperature=temperature, max_tokens=max_tokens, extra=extra
-        )
+        if self._semaphore is not None and not self._semaphore.acquire(timeout=self._remaining()):
+            raise TimeoutError("实时翻译槽位繁忙")
+        try:
+            return self._chat_unlocked(
+                messages, temperature=temperature, max_tokens=max_tokens, extra=extra
+            )
+        finally:
+            if self._semaphore is not None:
+                self._semaphore.release()
 
     def _chat_unlocked(
         self,
