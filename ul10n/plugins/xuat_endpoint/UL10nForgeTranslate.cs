@@ -66,6 +66,11 @@ namespace UL10nForge.Endpoint
             {
                 throw new EndpointInitializationException("Invalid [UL10nForge] Url: " + ex.Message);
             }
+            if (!string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new EndpointInitializationException("UL10nForgeTranslate only allows http:// or https:// endpoints.");
+            }
             try
             {
                 context.SetTranslationDelay(_delaySeconds);
@@ -109,30 +114,37 @@ namespace UL10nForge.Endpoint
 
         public override void OnExtractTranslation(IHttpTranslationExtractionContext context)
         {
-            string data = context.Response != null ? context.Response.Data : null;
-            if (string.IsNullOrEmpty(data))
+            try
             {
-                context.Fail("Empty response from UL10nForge server.");
-                return;
-            }
+                string data = context.Response != null ? context.Response.Data : null;
+                if (string.IsNullOrEmpty(data))
+                {
+                    context.Fail("Empty response from UL10nForge server.");
+                    return;
+                }
 
-            string[] expected = context.UntranslatedTexts;
-            int expectLen = (expected != null && expected.Length > 0) ? expected.Length : 1;
+                string[] expected = context.UntranslatedTexts;
+                int expectLen = (expected != null && expected.Length > 0) ? expected.Length : 1;
 
-            string[] parsed = DecodeTranslationsJson(data);
-            if (parsed == null || parsed.Length != expectLen)
-            {
-                context.Fail("Invalid translation response or item count.");
-                return;
-            }
+                string[] parsed = DecodeTranslationsJson(data);
+                if (parsed == null || parsed.Length != expectLen)
+                {
+                    context.Fail("Invalid translation response or item count.");
+                    return;
+                }
 
-            if (expectLen == 1)
-            {
-                context.Complete(parsed[0] ?? "");
+                if (expectLen == 1)
+                {
+                    context.Complete(parsed[0] ?? "");
+                }
+                else
+                {
+                    context.Complete(parsed);
+                }
             }
-            else
+            catch (Exception ex)
             {
-                context.Complete(parsed);
+                context.Fail("UL10nForge response parse error: " + ex.Message);
             }
         }
 

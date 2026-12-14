@@ -39,13 +39,10 @@ namespace UL10nForge.FontGuard
                 {
                     FontGuardCore.InstallXUnityFontPatch();
                 }
-                // Hook scene loads & deferred main-thread startup ticks (never lock out during early Load()!)
+                // Hook scene loads & deferred main-thread startup ticks.
+                // NEVER run synchronous scene/TMP/font mutations inside Load() before Unity finishes early init!
                 HookSceneLoaded();
-                if (!HookDeferredStartupTick())
-                {
-                    // Fallback if neither Canvas.willRenderCanvases nor Application.onBeforeRender is present
-                    FontGuardCore.RunGuardPass(true);
-                }
+                HookDeferredStartupTick();
             }
             catch (Exception ex)
             {
@@ -58,17 +55,10 @@ namespace UL10nForge.FontGuard
             _tickStep = 0;
             _nextTickUtc = DateTime.UtcNow.AddSeconds(StartupDelaysSec[0]);
 
-            // Prefer Application.onBeforeRender first: runs outside CanvasUpdateRegistry.PerformUpdate()
-            // (prevents graphic-rebuild errors when mutating TMP/UGUI) AND fires on UI Toolkit / 3D / IMGUI games!
-            if (TryAttachZeroArgEvent("UnityEngine.Application", "add_onBeforeRender", "remove_onBeforeRender"))
-            {
-                return true;
-            }
-            if (TryAttachZeroArgEvent("UnityEngine.Canvas", "add_willRenderCanvases", "remove_willRenderCanvases"))
-            {
-                return true;
-            }
-            return false;
+            // ONLY use Application.onBeforeRender (runs cleanly outside CanvasUpdateRegistry.PerformUpdate()).
+            // NEVER attach to Canvas.willRenderCanvases: mutating TMP/UGUI during graphic rebuild throws
+            // InvalidOperationException and freezes UI interactions. If onBeforeRender is absent, SceneManager.sceneLoaded drives passes safely.
+            return TryAttachZeroArgEvent("UnityEngine.Application", "add_onBeforeRender", "remove_onBeforeRender");
         }
 
         private bool TryAttachZeroArgEvent(string typeName, string addMethod, string removeMethod)
@@ -177,7 +167,13 @@ namespace UL10nForge.FontGuard
 
         private static void OnSceneLoadedGeneric<TScene, TMode>(TScene scene, TMode mode)
         {
-            FontGuardCore.RunSceneLoadedPass(FontGuardCore.IsAdditiveLoadMode(mode));
+            try
+            {
+                FontGuardCore.RunSceneLoadedPass(FontGuardCore.IsAdditiveLoadMode(mode));
+            }
+            catch
+            {
+            }
         }
     }
 }

@@ -29,7 +29,7 @@ namespace UL10nForge.FontGuard
                 {
                     FontGuardCore.InstallXUnityFontPatch();
                 }
-                FontGuardCore.RunGuardPass(true);
+                // Defer first guard pass to OnUpdate / OnSceneWasLoaded so Unity graphics & TMP finish initializing first
                 _stepIndex = 0;
                 _nextCheckUtc = DateTime.UtcNow.AddSeconds(StartupDelaysSec[0]);
             }
@@ -42,7 +42,14 @@ namespace UL10nForge.FontGuard
         public override void OnUpdate()
         {
             if (_stepIndex >= StartupDelaysSec.Length || DateTime.UtcNow < _nextCheckUtc) return;
-            FontGuardCore.RunGuardPass(!FontGuardCore.IsTmpHealthy);
+            try
+            {
+                FontGuardCore.RunGuardPass(_stepIndex == 0 || !FontGuardCore.IsTmpHealthy);
+            }
+            catch (Exception ex)
+            {
+                LoggerInstance.Warning("[UL10nForge.FontGuard] OnUpdate guard pass skipped: " + ex.Message);
+            }
             _stepIndex++;
             _nextCheckUtc = _stepIndex < StartupDelaysSec.Length
                 ? DateTime.UtcNow.AddSeconds(StartupDelaysSec[_stepIndex])
@@ -51,7 +58,13 @@ namespace UL10nForge.FontGuard
 
         public override void OnSceneWasLoaded(int buildIndex, string sceneName)
         {
-            FontGuardCore.RunSceneLoadedPass(false);
+            try
+            {
+                FontGuardCore.RunSceneLoadedPass(false);
+            }
+            catch
+            {
+            }
         }
     }
 }

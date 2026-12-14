@@ -76,7 +76,21 @@ namespace UL10nForge.FontGuard
         {
             if (_startupDone || DateTime.UtcNow < _nextCheckUtc) return;
 
-            FontGuardCore.RunGuardPass(!FontGuardCore.IsTmpHealthy);
+            try
+            {
+                if (!TextGetterCompatPatch.IsInstalled)
+                {
+                    TextGetterCompatPatch.Install(
+                        delegate(string msg) { Logger.LogInfo(msg); },
+                        delegate(string msg) { Logger.LogWarning(msg); }
+                    );
+                }
+                FontGuardCore.RunGuardPass(!FontGuardCore.IsTmpHealthy);
+            }
+            catch (Exception ex)
+            {
+                Logger.LogWarning("[UL10nForge.FontGuard] Update guard pass skipped: " + ex.Message);
+            }
             _stepIndex++;
             if (_stepIndex >= StartupDelaysSec.Length)
             {
@@ -111,7 +125,13 @@ namespace UL10nForge.FontGuard
 
         private static void OnSceneLoadedGeneric<TScene, TMode>(TScene scene, TMode mode)
         {
-            FontGuardCore.RunSceneLoadedPass(FontGuardCore.IsAdditiveLoadMode(mode));
+            try
+            {
+                FontGuardCore.RunSceneLoadedPass(FontGuardCore.IsAdditiveLoadMode(mode));
+            }
+            catch
+            {
+            }
         }
     }
 
@@ -129,6 +149,7 @@ namespace UL10nForge.FontGuard
     internal static class TextGetterCompatPatch
     {
         private static bool _installed;
+        internal static bool IsInstalled { get { return _installed; } }
         private static Assembly _selfAsm;
         private static Assembly _xuatAsm;
         private static Type _helperType;
@@ -370,7 +391,9 @@ namespace UL10nForge.FontGuard
                         Assembly a = dt.Assembly;
                         if (IsReflectionOrDetourFrame(dt, a)) continue;
 
-                        if (a == _xuatAsm && dt.Name != null && dt.Name.EndsWith("_text_Hook", StringComparison.Ordinal))
+                        if (a == _xuatAsm
+                            && ((dt.Namespace != null && dt.Namespace.StartsWith("XUnity.AutoTranslator.Plugin.Core.Hooks", StringComparison.Ordinal))
+                                || (dt.Name != null && dt.Name.EndsWith("_Hook", StringComparison.Ordinal))))
                         {
                             continue;
                         }
