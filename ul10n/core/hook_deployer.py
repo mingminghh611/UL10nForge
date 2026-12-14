@@ -9,7 +9,6 @@ import ctypes
 import os
 import re
 import shutil
-import subprocess
 import sys
 import zipfile
 from dataclasses import dataclass
@@ -91,10 +90,35 @@ def _copy_file_checked(src: Path, dst: Path) -> None:
         raise
 
 
+_MAX_ZIP_EXTRACT_FILES = 512
+_MAX_ZIP_EXTRACT_BYTES = 256 * 1024 * 1024
+
+
+def _has_symlink_ancestor(path: Path, stop_root: Path) -> bool:
+    """Return True if `path` or any parent up to (not including) `stop_root` is a symlink/junction."""
+    cur = path
+    stop = stop_root.resolve()
+    while True:
+        try:
+            if cur.resolve() == stop:
+                return False
+        except OSError:
+            return True
+        if os.path.lexists(cur):
+            try:
+                if cur.is_symlink() or (cur.is_dir() and cur.resolve() != cur):
+                    return True
+            except OSError:
+                return True
+        if cur.parent == cur:
+            return False
+        cur = cur.parent
+
+
 def _safe_extract_zip(
     zip_path: Path, dest_root: Path, *, skip_existing: bool = False
 ) -> tuple[list[str], list[str]]:
-    """Safely extract zip into dest_root (zip-slip protected).
+    """Safely extract zip into dest_root (zip-slip, symlink & zip-bomb protected).
 
     Returns `(written_files, newly_created_files)` so uninstall ONLY deletes files
     created by UL10nForge and never clobbers pre-existing player mods/loaders.
@@ -102,14 +126,26 @@ def _safe_extract_zip(
     root = dest_root.resolve()
     written: list[str] = []
     created: list[str] = []
+    file_count = 0
+    total_bytes = 0
     with zipfile.ZipFile(zip_path, "r") as zf:
         for info in zf.infolist():
             if info.is_dir():
                 continue
+            file_count += 1
+            if file_count > _MAX_ZIP_EXTRACT_FILES:
+                raise ValueError(f"压缩包文件数量超限（>{_MAX_ZIP_EXTRACT_FILES}）：{zip_path.name}")
+            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                raise ValueError(f"压缩包包含不安全的符号链接：{info.filename}")
+            if info.file_size < 0 or total_bytes + info.file_size > _MAX_ZIP_EXTRACT_BYTES:
+                raise ValueError(f"压缩包解压体积超限（>{_MAX_ZIP_EXTRACT_BYTES // (1024 * 1024)}MB）：{zip_path.name}")
             rel = info.filename.replace("\\", "/").lstrip("/")
-            if not rel or ".." in Path(rel).parts:
+            if not rel or ":" in rel or ".." in Path(rel).parts:
                 raise ValueError(f"压缩包包含不安全路径：{info.filename}")
-            target = (root / rel).resolve()
+            raw_target = root / rel
+            if _has_symlink_ancestor(raw_target, root):
+                raise ValueError(f"目标路径包含符号链接或目录联接：{info.filename}")
+            target = raw_target.resolve()
             if not target.is_relative_to(root):
                 raise ValueError(f"压缩包路径逃逸：{info.filename}")
             existed = target.exists()
@@ -118,7 +154,16 @@ def _safe_extract_zip(
             target.parent.mkdir(parents=True, exist_ok=True)
             try:
                 with zf.open(info, "r") as src, target.open("wb") as dst:
-                    shutil.copyfileobj(src, dst)
+                    while True:
+                        chunk = src.read(65536)
+                        if not chunk:
+                            break
+                        total_bytes += len(chunk)
+                        if total_bytes > _MAX_ZIP_EXTRACT_BYTES:
+                            raise ValueError(
+                                f"压缩包解压体积超限（>{_MAX_ZIP_EXTRACT_BYTES // (1024 * 1024)}MB）：{zip_path.name}"
+                            )
+                        dst.write(chunk)
             except PermissionError as exc:
                 raise RuntimeError(
                     f"无法写入 {target.name}：文件正在被占用（请先完全关闭游戏窗口后再重试）。"
@@ -282,9 +327,11 @@ def _build_xuat_config(
     )
 
 
-def _safe_bepinex_cfg_text() -> str:
-    """Minimal safe BepInEx.cfg avoiding console clutter and Unity-log hook conflicts."""
+def _safe_bepinex_cfg_text(*, is_il2cpp: bool = False) -> str:
+    """Minimal safe BepInEx.cfg avoiding console clutter, Unity-log hook conflicts, and Mono manager destruction."""
+    chainloader = "" if is_il2cpp else "[Chainloader]\nHideManagerGameObject = true\n\n"
     return (
+        f"{chainloader}"
         "[Logging]\n"
         "UnityLogListening = false\n"
         "\n"
@@ -586,19 +633,49 @@ def deploy_hook(
         )
 
     chosen_loader = (loader or game_info.recommended_loader or "bepinex").lower()
+    if game_info.arch == "arm64":
+        raise ValueError("检测到 ARM64 架构游戏，当前内置 BepInEx / MelonLoader 仅支持 Windows x64 / x86。")
     runtime_type = game_info.runtime_type if game_info.runtime_type in ("mono", "il2cpp") else "mono"
     arch = game_info.arch if game_info.arch in ("x64", "x86") else "x64"
 
     kits_dir = app_root / "resources" / "hook_kits"
     loader_zip, xuat_zip = _select_kit_zips(kits_dir, runtime_type, arch, chosen_loader)
 
-    # Detect if player already had third-party mods installed (ignore our own XUnity/UL10nForge files on redeploy)
+    previous = previous_manifest or getattr(game_info, "_deployment", {}) or {}
+    prev_files = {
+        str(x).replace("\\", "/").casefold()
+        for x in (*(previous.get("files") or []), *(previous.get("created_files") or []))
+    }
+
+    # Detect if player already had third-party mods/loaders/proxy DLLs installed
     if chosen_loader == "bepinex":
         if (game_dir / "MelonLoader").is_dir() and (game_dir / "version.dll").is_file():
             raise RuntimeError(
                 "检测到游戏目录已安装 MelonLoader（version.dll），同时安装 BepInEx 会导致双注入启动崩溃。"
                 "请先卸载 MelonLoader，或在工作台选择 MelonLoader 接入。"
             )
+        if (
+            (game_dir / "winhttp.dll").is_file()
+            and not (game_dir / "BepInEx" / "core").is_dir()
+            and "winhttp.dll" not in prev_files
+        ):
+            raise RuntimeError(
+                "检测到游戏目录已存在非 BepInEx 的第三方 winhttp.dll（可能是其他 Mod、画质补丁或平台插件），"
+                "为避免覆盖导致游戏启动报错已停止部署。请先备份/移出该文件，或对 64 位 IL2CPP 游戏改用 MelonLoader。"
+            )
+        if (game_dir / "BepInEx" / "core").is_dir():
+            has_bep5 = (game_dir / "BepInEx" / "core" / "BepInEx.Preloader.dll").is_file()
+            has_bep6_il2 = (game_dir / "BepInEx" / "core" / "BepInEx.Unity.IL2CPP.dll").is_file()
+            if runtime_type == "il2cpp" and has_bep5 and not has_bep6_il2:
+                raise RuntimeError(
+                    "检测到游戏目录已存在 BepInEx 5 (Mono) 文件，但当前游戏为 IL2CPP 运行时，混合部署会导致启动崩溃。"
+                    "请先备份并清理旧的 BepInEx 目录后重新接入。"
+                )
+            if runtime_type == "mono" and has_bep6_il2 and not has_bep5:
+                raise RuntimeError(
+                    "检测到游戏目录已存在 BepInEx 6 (IL2CPP) 文件，但当前游戏为 Mono 运行时，混合部署会导致启动崩溃。"
+                    "请先备份并清理旧的 BepInEx 目录后重新接入。"
+                )
         plugins_dir = game_dir / "BepInEx" / "plugins"
         other_plugins = [
             p for p in (plugins_dir.iterdir() if plugins_dir.is_dir() else [])
@@ -611,12 +688,36 @@ def deploy_hook(
                 "检测到游戏目录已安装 BepInEx（winhttp.dll），同时安装 MelonLoader 会导致双注入启动崩溃。"
                 "请先卸载 BepInEx，或在工作台改用 BepInEx 接入。"
             )
+        if (
+            (game_dir / "version.dll").is_file()
+            and not (game_dir / "MelonLoader").is_dir()
+            and "version.dll" not in prev_files
+        ):
+            raise RuntimeError(
+                "检测到游戏目录已存在非 MelonLoader 的第三方 version.dll，为避免覆盖导致启动崩溃已停止部署。"
+                "请改用 BepInEx 接入，或先备份/移出该文件。"
+            )
         mods_dir = game_dir / "Mods"
         other_mods = [
             p for p in (mods_dir.iterdir() if mods_dir.is_dir() else [])
             if not p.name.lower().startswith(("xunity.", "ul10nforge."))
         ]
         preexisting_loader = (game_dir / "MelonLoader").is_dir() and bool(other_mods)
+
+    # Pre-flight write check so read-only / UAC-protected directories fail cleanly before partial extraction
+    probe = game_dir / f".ul10n_write_probe_{os.getpid()}.tmp"
+    try:
+        probe.write_bytes(b"")
+    except OSError as exc:
+        raise RuntimeError(
+            f"游戏目录无写入权限（{game_dir}）：请将游戏移出受保护的系统目录，或调整文件夹权限后重试。"
+        ) from exc
+    finally:
+        if probe.exists():
+            try:
+                probe.unlink()
+            except OSError:
+                pass
 
     written_files: list[str] = []
     created_files: list[str] = []
@@ -671,11 +772,11 @@ def deploy_hook(
             if not existed:
                 created_files.append(rel_cpp)
 
-    # Write safe BepInEx.cfg on fresh BepInEx deploy (disables UnityLogListening to prevent IL2CPP hook conflicts)
+    # Write safe BepInEx.cfg on fresh BepInEx deploy (disables UnityLogListening & hides Mono manager GO)
     if chosen_loader == "bepinex" and not preexisting_loader:
         bep_cfg = game_dir / "BepInEx" / "config" / "BepInEx.cfg"
         if not bep_cfg.exists():
-            bep_cfg.write_text(_safe_bepinex_cfg_text(), encoding="utf-8", newline="\n")
+            bep_cfg.write_text(_safe_bepinex_cfg_text(is_il2cpp=(runtime_type == "il2cpp")), encoding="utf-8", newline="\n")
             rel_bep = bep_cfg.relative_to(game_dir).as_posix()
             written_files.append(rel_bep)
             created_files.append(rel_bep)
@@ -799,13 +900,25 @@ def refresh_hook_config(
                     count=1,
                     flags=re.IGNORECASE,
                 )
+                if runtime_type == "mono" and not preexisting_loader:
+                    if re.search(r"(?im)^HideManagerGameObject\s*=", patched):
+                        patched = re.sub(
+                            r"(?im)^(HideManagerGameObject\s*=\s*)false\b",
+                            r"\1true",
+                            patched,
+                            count=1,
+                        )
+                    elif "[Chainloader]" in patched:
+                        patched = patched.replace("[Chainloader]\n", "[Chainloader]\nHideManagerGameObject = true\n", 1)
+                    else:
+                        patched = "[Chainloader]\nHideManagerGameObject = true\n\n" + patched
                 if patched != raw_bep:
                     bep_cfg.write_text(patched, encoding="utf-8", newline="\n")
             except OSError:
                 pass
         else:
             created.append(bep_cfg.relative_to(game_dir).as_posix())
-            bep_cfg.write_text(_safe_bepinex_cfg_text(), encoding="utf-8", newline="\n")
+            bep_cfg.write_text(_safe_bepinex_cfg_text(is_il2cpp=(runtime_type == "il2cpp")), encoding="utf-8", newline="\n")
 
     has_fast_ep, _w_ep, _c_ep = _sync_fast_endpoint_dll(game_dir, app_root, chosen_loader)
     endpoint_url = f"http://127.0.0.1:{int(server_port)}/xuat/translate/{project_id}"
@@ -981,7 +1094,7 @@ def build_standalone_patch_zip(
             added.add(fg_ini_rel)
 
         if chosen_loader == "bepinex":
-            out_zf.writestr("BepInEx/config/BepInEx.cfg", _safe_bepinex_cfg_text().encode("utf-8"))
+            out_zf.writestr("BepInEx/config/BepInEx.cfg", _safe_bepinex_cfg_text(is_il2cpp=(runtime_type == "il2cpp")).encode("utf-8"))
         elif chosen_loader == "melonloader":
             cpp2il_cands = sorted(kits_dir.glob("Cpp2IL*.exe")) if kits_dir.is_dir() else []
             if cpp2il_cands:
@@ -1080,42 +1193,35 @@ def ensure_ascii_launch_dir(
     else:
         roots = [Path(r) for r in junction_roots]
 
-    import base64
+    try:
+        import _winapi  # type: ignore[import-not-found]
+        create_junction = getattr(_winapi, "CreateJunction", None)
+    except Exception:
+        create_junction = None
 
-    ps_script = "New-Item -ItemType Junction -Path $env:UL10N_JUNC_PATH -Target $env:UL10N_JUNC_TARGET -Force | Out-Null"
-    ps_encoded = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    for base in roots:
-        if not str(base).isascii():
-            continue
-        junc = base / safe_id
-        try:
-            base.mkdir(parents=True, exist_ok=True)
-            if os.path.lexists(junc):
-                try:
-                    if junc.resolve() == real_dir and junc.is_dir():
-                        return junc, True, f"已通过纯英文通道启动（{junc}）"
-                except OSError:
-                    pass
-                # os.rmdir on Windows calls RemoveDirectoryW — safely removes junction reparse point ONLY
-                try:
-                    os.rmdir(junc)
-                except OSError:
-                    pass
-            env = dict(os.environ)
-            env["UL10N_JUNC_PATH"] = str(junc)
-            env["UL10N_JUNC_TARGET"] = str(real_dir)
-            res = subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", ps_encoded],
-                capture_output=True,
-                creationflags=flags,
-                env=env,
-                timeout=8.0,
-            )
-            if res.returncode == 0 and junc.is_dir() and str(junc).isascii():
-                return junc, True, f"已自动创建纯英文启动通道（{junc}）以规避 Mono 路径钩子崩溃"
-        except Exception:
-            continue
+    if create_junction is not None:
+        for base in roots:
+            if not str(base).isascii():
+                continue
+            junc = base / safe_id
+            try:
+                base.mkdir(parents=True, exist_ok=True)
+                if os.path.lexists(junc):
+                    try:
+                        if junc.resolve() == real_dir and junc.is_dir():
+                            return junc, True, f"已通过纯英文通道启动（{junc}）"
+                    except OSError:
+                        pass
+                    # os.rmdir on Windows calls RemoveDirectoryW — safely removes junction reparse point ONLY
+                    try:
+                        os.rmdir(junc)
+                    except OSError:
+                        continue
+                create_junction(str(real_dir), str(junc))
+                if junc.is_dir() and str(junc).isascii():
+                    return junc, True, f"已自动创建纯英文启动通道（{junc}）以规避 Mono 路径钩子崩溃"
+            except Exception:
+                continue
 
     short_dir = _try_windows_short_path(real_dir)
     if short_dir is not None:
@@ -1132,6 +1238,9 @@ def inspect_hook_diagnostics(
     engine_hint: str = "",
     runtime_type: str = "mono",
     executable: str = "",
+    arch: str = "x64",
+    expected_server_port: int | None = None,
+    hook_deployed: bool = False,
 ) -> dict[str, Any]:
     """Read-only runtime & environment health diagnostics for a game project."""
     root = Path(game_dir)
@@ -1156,6 +1265,52 @@ def inspect_hook_diagnostics(
         })
         return {"healthy": False, "issues": issues, "non_ascii_path": has_non_ascii_path(root), "log_checked": False}
 
+    if (arch or "").lower() == "arm64":
+        issues.append({
+            "code": "arm64_unsupported",
+            "severity": "error",
+            "title": "检测到 ARM64 架构游戏（当前暂不支持注入）",
+            "detail": "当前内置的 BepInEx / MelonLoader 套件仅支持 Windows x64 / x86 Unity 游戏，ARM64 原生程序无法加载。",
+        })
+
+    chosen_loader = (loader or "bepinex").lower()
+    if not hook_deployed:
+        if chosen_loader == "bepinex" and (root / "winhttp.dll").is_file() and not (root / "BepInEx" / "core").is_dir():
+            issues.append({
+                "code": "foreign_proxy_dll",
+                "severity": "warn",
+                "title": "游戏目录已存在第三方 winhttp.dll",
+                "detail": "目录中已有非 BepInEx 的 winhttp.dll，直接覆盖可能导致游戏报错；请先确认该文件用途，或对 64 位 IL2CPP 游戏改用 MelonLoader。",
+            })
+        elif chosen_loader == "melonloader" and (root / "version.dll").is_file() and not (root / "MelonLoader").is_dir():
+            issues.append({
+                "code": "foreign_proxy_dll",
+                "severity": "warn",
+                "title": "游戏目录已存在第三方 version.dll",
+                "detail": "目录中已有非 MelonLoader 的 version.dll，建议改用 BepInEx 接入以避免冲突。",
+            })
+    else:
+        # Check for missing core loader/XUnity files (e.g. Steam verify or antivirus quarantine)
+        if chosen_loader == "melonloader":
+            required_files = [
+                root / "version.dll",
+                root / "MelonLoader",
+                root / "UserLibs" / "XUnity.AutoTranslator.Plugin.Core.dll",
+            ]
+        else:
+            required_files = [
+                root / "winhttp.dll",
+                root / "BepInEx" / "core",
+                root / "BepInEx" / "plugins" / "XUnity.AutoTranslator" / "XUnity.AutoTranslator.Plugin.Core.dll",
+            ]
+        if any(not p.exists() for p in required_files):
+            issues.append({
+                "code": "missing_loader_files",
+                "severity": "error",
+                "title": "部分汉化插件核心文件缺失（可能被安全软件隔离或 Steam 校验还原）",
+                "detail": "请点击「一键修复」自动补全缺失的加载器与翻译插件文件，并将游戏目录加入安全软件白名单。",
+            })
+
     non_ascii_dir = has_non_ascii_path(root)
     exe_name = Path(executable).name if executable else ""
     non_ascii_exe = bool(exe_name and not exe_name.isascii())
@@ -1178,7 +1333,7 @@ def inspect_hook_diagnostics(
     # Inspect loader log (read-only tail) for real runtime failures
     log_path = (
         root / "MelonLoader" / "Latest.log"
-        if (loader or "bepinex").lower() == "melonloader"
+        if chosen_loader == "melonloader"
         else root / "BepInEx" / "LogOutput.log"
     )
     log_checked = False
@@ -1191,6 +1346,44 @@ def inspect_hook_diagnostics(
             log_text = raw.decode("utf-8", errors="ignore")
         except OSError:
             log_text = ""
+
+        if "BadImageFormatException" in log_text:
+            issues.append({
+                "code": "arch_mismatch",
+                "severity": "error",
+                "title": "上次运行时检测到 32/64 位架构不匹配（BadImageFormatException）",
+                "detail": "加载器或插件位数与游戏主程序不匹配。请点击「一键修复」重新按当前游戏架构部署插件。",
+            })
+
+        if (
+            ("Il2CppInterop" in log_text or "Cpp2IL" in log_text or "Il2CppAssemblyGenerator" in log_text)
+            and any(
+                k in log_text
+                for k in ("MissingMethodException", "TypeLoadException", "EntryPointNotFoundException", "Failed to generate")
+            )
+        ):
+            issues.append({
+                "code": "il2cpp_interop_corrupt",
+                "severity": "error",
+                "title": "IL2CPP 互操作缓存异常或游戏已更新导致启动报错",
+                "detail": "日志检测到 Il2CppInterop/Cpp2IL 报错。点击「一键修复」将自动清理损坏的 interop/cache 缓存，下次启动将重新生成。",
+            })
+
+        if "TextGetterCompatModeHelper" in log_text and "NullReferenceException" in log_text:
+            issues.append({
+                "code": "textgetter_softlock",
+                "severity": "error",
+                "title": "检测到对话/交互文本读取异常（可能导致点不动或卡死）",
+                "detail": "日志记录了 XUnity TextGetterCompatModeHelper 空引用异常。请点击「一键修复」更新最新版 FontGuard 守护插件。",
+            })
+
+        if "graphic rebuild while we are already inside a graphic rebuild loop" in log_text:
+            issues.append({
+                "code": "canvas_rebuild_loop",
+                "severity": "error",
+                "title": "检测到 Canvas UI 重绘冲突（可能导致按钮无响应或界面冻结）",
+                "detail": "请点击「一键修复」升级最新版无重绘冲突的 FontGuard 守护插件。",
+            })
 
         if "Illegal byte sequence" in log_text or "RuntimeAssembly.get_code_base" in log_text:
             issues.append({
@@ -1249,7 +1442,7 @@ def inspect_hook_diagnostics(
                 "detail": "日志记录 UnityEngine.Font.CreateDynamicFontFromOSFont 被裁剪。请点击「启动游戏」自动部署最新版 FontGuard 热修补插件以彻底修复。",
             })
 
-    # Also check deployed AutoTranslatorConfig.ini for stale FromLanguage=en on Japanese-named folder
+    # Also check deployed AutoTranslatorConfig.ini for stale FromLanguage=en or server port mismatch
     cfg_path = get_xuat_paths(root, loader)["config"]
     if cfg_path.is_file():
         try:
@@ -1262,6 +1455,15 @@ def inspect_hook_diagnostics(
                     "title": "实时配置源语言被锁定为英文，可能忽略日文对白",
                     "detail": "重新点击「启动游戏」将自动刷新为 FromLanguage=auto，确保界面与日文对白全部被捕获。",
                 })
+            if expected_server_port is not None:
+                m_port = re.search(r"(?m)^Url\s*=\s*https?://(?:127\.0\.0\.1|localhost):(\d+)/xuat/translate", cfg_txt)
+                if m_port and int(m_port.group(1)) != int(expected_server_port):
+                    issues.append({
+                        "code": "port_mismatch",
+                        "severity": "warn",
+                        "title": f"游戏内翻译配置端口（{m_port.group(1)}）与当前工作台端口（{expected_server_port}）不一致",
+                        "detail": "点击「一键修复」或通过工作台「启动游戏」将自动同步最新端口配置。",
+                    })
         except OSError:
             pass
 
