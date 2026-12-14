@@ -6,6 +6,7 @@ import json
 import os
 import re
 import ssl
+from functools import lru_cache
 import threading
 import time
 import urllib.request
@@ -170,6 +171,16 @@ def _normalize_proxy_url(raw_url: str) -> str:
     return u
 
 
+@lru_cache(maxsize=4)
+def _trusted_context(path: str, modified_ns: int, size: int) -> ssl.SSLContext:
+    return ssl.create_default_context(cafile=path)
+
+
+def _certificate_context(path: str) -> ssl.SSLContext:
+    stat = os.stat(path)
+    return _trusted_context(os.path.abspath(path), stat.st_mtime_ns, stat.st_size)
+
+
 def _resolve_ssl_verify(is_loopback: bool) -> bool | ssl.SSLContext:
     if is_loopback:
         return False
@@ -178,14 +189,14 @@ def _resolve_ssl_verify(is_loopback: bool) -> bool | ssl.SSLContext:
         val = (os.environ.get(env_key) or "").strip()
         if val and os.path.isfile(val):
             try:
-                return ssl.create_default_context(cafile=val)
+                return _certificate_context(val)
             except Exception:
                 pass
     try:
         import certifi
         ca = certifi.where()
         if ca and os.path.isfile(ca):
-            return ssl.create_default_context(cafile=ca)
+            return _certificate_context(ca)
     except Exception:
         pass
     return True
@@ -773,7 +784,11 @@ class LLMClient:
                     err_msg = _friendly_http_error(resp.status_code, resp.text[:200])
                     if attempt < self.max_retries:
                         delay = retry_after if retry_after > 0 else min(10.0, 1.0 * (2**attempt))
-                        time.sleep(delay)
+                        rem = self._remaining()
+                        if rem is not None:
+                            delay = min(delay, max(0.0, rem - 0.5))
+                        if delay > 0:
+                            time.sleep(delay)
                         attempt += 1
                         continue
                     raise RuntimeError(err_msg)
@@ -786,7 +801,12 @@ class LLMClient:
                         f"云端接口返回非 JSON 数据：{resp.text[:160].strip() or json_exc}"
                     )
                     if attempt < self.max_retries:
-                        time.sleep(min(4.0, 0.8 * (2**attempt)))
+                        delay = min(4.0, 0.8 * (2**attempt))
+                        rem = self._remaining()
+                        if rem is not None:
+                            delay = min(delay, max(0.0, rem - 0.5))
+                        if delay > 0:
+                            time.sleep(delay)
                         attempt += 1
                         continue
                     raise last_err from json_exc
@@ -825,7 +845,7 @@ class LLMClient:
                     prompt_tokens=p_tok,
                     completion_tokens=c_tok,
                 )
-            except ValueError:
+            except (ValueError, TimeoutError):
                 raise
             except Exception as exc:
                 last_err = exc
@@ -839,7 +859,12 @@ class LLMClient:
                 if isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError)):
                     self._rebuild_client()
                 if attempt < self.max_retries:
-                    time.sleep(min(8.0, 0.8 * (2**attempt)))
+                    delay = min(8.0, 0.8 * (2**attempt))
+                    rem = self._remaining()
+                    if rem is not None:
+                        delay = min(delay, max(0.0, rem - 0.5))
+                    if delay > 0:
+                        time.sleep(delay)
                 attempt += 1
         raise RuntimeError(f"无法连接模型服务：{last_err}")
 

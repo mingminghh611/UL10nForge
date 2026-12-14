@@ -1,7 +1,7 @@
 """Application service container tying together stores, runtime manager, hot caches, and task runner."""
 from __future__ import annotations
 
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from datetime import datetime
 import json
 import logging
@@ -48,7 +48,6 @@ from ul10n.core.quality import (
     ExclusionMatcher,
     GlossaryMatcher,
     detect_source_language,
-    is_noisy_context_line,
 )
 from ul10n.core.text_scanner import scan_unity_static_texts_detailed
 from ul10n.core.xuat_codec import (
@@ -62,7 +61,6 @@ from ul10n.engine.runtime_manager import LlamaRuntimeManager
 from ul10n.engine.tasks import EventBus, TaskManager
 from ul10n.engine.translator import TranslationPipeline, build_glossary_matcher
 
-_LIVE_CONTEXT_TTL_SEC = 45.0
 _LIVE_ENTRY_CACHE_MAX = 8000
 
 
@@ -77,6 +75,7 @@ class AppServices:
         self.app_root = Path(app_root).resolve()
         self.data_dir = Path(data_dir).resolve() if data_dir else (Path.home() / ".ul10nforge")
         self.global_store = GlobalStore(self.data_dir)
+        self.listening_port: int | None = None
         self.bus = EventBus()
         self.tasks = TaskManager(self.bus)
         self.runtime = LlamaRuntimeManager(
@@ -102,7 +101,6 @@ class AppServices:
         self._live_ctx_cache: dict[str, tuple[GameContext, list[GlossaryItem], GlossaryMatcher]] = {}
         self._live_excl_cache: dict[str, tuple[ExclusionRules, ExclusionMatcher]] = {}
         self._live_entry_cache: dict[str, dict[str, Entry]] = {}
-        self._live_recent_lines: dict[str, deque[tuple[float, str]]] = {}
         self._legacy_tmp_cache: dict[str, bool] = {}
 
         # Restore most recently opened project if available
@@ -275,6 +273,34 @@ class AppServices:
             project_id, src_list, out_list, apply_existing=apply_existing
         )
 
+    def live_cache_hits(self, project_id: str, items: list[str]) -> list[str] | None:
+        """Resolve an already-seen batch without SQLite, worker handoff or model configuration."""
+        from ul10n.core.quality import has_extra_paragraph
+
+        with self._live_cache_lock:
+            rules = self._live_excl_cache.get(project_id)
+            bucket = self._live_entry_cache.get(project_id)
+            if not bucket or not rules or self._legacy_tmp_cache.get(project_id) is not False:
+                return None
+            excl = rules[1]
+            values = []
+            for original in items:
+                entry = bucket.get(original)
+                if not entry or entry.source != "xuat_live" or not entry.translation:
+                    return None
+                if entry.status not in (STATUS_EDITED, STATUS_TRANSLATED):
+                    return None
+                if not excl.is_empty:
+                    if not (entry.locked or entry.status == STATUS_EDITED):
+                        if excl.match_source(original) is not None or excl.match_output(original, entry.translation) is not None:
+                            return None
+                if entry.status == STATUS_TRANSLATED and not entry.locked and has_extra_paragraph(original, entry.translation):
+                    return None
+                values.append(entry.translation)
+                if isinstance(bucket, OrderedDict):
+                    bucket.move_to_end(original)
+            return values
+
     def get_cached_entry(self, project_id: str, original: str) -> Entry | None:
         with self._live_cache_lock:
             bucket = self._live_entry_cache.get(project_id)
@@ -305,39 +331,6 @@ class AppServices:
                 self._live_entry_cache.clear()
             else:
                 self._live_entry_cache.pop(project_id, None)
-
-    def record_live_line(self, project_id: str, original: str) -> None:
-        """Record dialogue-like live lines with timestamp (skips noisy short menu buttons & CV/metadata lines)."""
-        text = (original or "").strip()
-        if not text or is_noisy_context_line(text):
-            return
-        # Filter out ultra-short UI buttons ("Back", "Settings", "Audio") so menu clicks never pollute dialogue context
-        looks_dialogue = len(text) >= 14 or any(p in text for p in (".", "!", "?", "。", "！", "？", ",", "，"))
-        if not looks_dialogue:
-            return
-        now = time.monotonic()
-        with self._live_cache_lock:
-            buf = self._live_recent_lines.get(project_id)
-            if buf is None:
-                buf = deque(maxlen=4)
-                self._live_recent_lines[project_id] = buf
-            # Clear stale scene context after inactivity
-            if buf and (now - buf[-1][0]) > _LIVE_CONTEXT_TTL_SEC:
-                buf.clear()
-            if not buf or buf[-1][1] != text:
-                buf.append((now, text))
-
-    def recent_live_lines(self, project_id: str, *, exclude: str = "") -> list[str]:
-        ex = (exclude or "").strip()
-        now = time.monotonic()
-        with self._live_cache_lock:
-            buf = self._live_recent_lines.get(project_id)
-            if not buf:
-                return []
-            fresh = [line for ts, line in buf if (now - ts) <= _LIVE_CONTEXT_TTL_SEC and line != ex]
-            return fresh[-3:]
-
-    # ── Settings & Stores ─────────────────────────────────────────────────
 
     def settings(self) -> AppSettings:
         return self.global_store.load_settings()
@@ -401,7 +394,6 @@ class AppServices:
         self.invalidate_translation_cache(pid)
         self.invalidate_entry_cache(pid)
         with self._live_cache_lock:
-            self._live_recent_lines.pop(pid, None)
             self._legacy_tmp_cache.pop(pid, None)
         with self._sync_lock:
             self._live_dirty_projects.discard(pid)
@@ -446,8 +438,6 @@ class AppServices:
             store.set_kv("game_context", {})
         self.invalidate_translation_cache(project_id)
         self.invalidate_entry_cache(project_id)
-        with self._live_cache_lock:
-            self._live_recent_lines.pop(project_id, None)
         # Mark prescan version done so reopening won't unexpectedly re-run unless user scans
         store.set_kv("prescan_version", 2)
 
@@ -854,6 +844,7 @@ class AppServices:
                     "original": e.original,
                     "translation": e.translation,
                     "status": e.status,
+                    "locked": e.locked,
                 }
                 for e in entries
             ],
@@ -876,7 +867,8 @@ class AppServices:
         if isinstance(raw_ctx, dict):
             cur_ctx = store.load_context()
             incoming_ctx = GameContext.from_dict(raw_ctx)
-            if not cur_ctx.is_ready and incoming_ctx.is_ready:
+            if (not (cur_ctx.is_ready or cur_ctx.characters or cur_ctx.terms)
+                    and (incoming_ctx.is_ready or incoming_ctx.characters or incoming_ctx.terms)):
                 store.save_context(incoming_ctx)
                 imported_context = True
 
@@ -900,14 +892,17 @@ class AppServices:
             glossary_added += 1
 
         pairs: list[tuple[str, str]] = []
+        approvals: dict[str, tuple[str, bool]] = {}
         raw_entries = payload.get("entries")
         for item in (raw_entries if isinstance(raw_entries, list) else []):
             if not isinstance(item, dict):
                 continue
             orig = str(item.get("original") or "")
             tr = str(item.get("translation") or "")
-            if orig and tr:
+            if orig and tr and orig not in approvals:
                 pairs.append((orig, tr))
+                status = STATUS_EDITED if item.get("status") == STATUS_EDITED else STATUS_TRANSLATED
+                approvals[orig] = (status, item.get("locked", status == STATUS_EDITED) is True)
 
         raw_excl = payload.get("exclusion_rules")
         if isinstance(raw_excl, dict):
@@ -921,7 +916,7 @@ class AppServices:
             )
             store.save_exclusion_rules(merged_excl)
 
-        entry_res = store.bulk_import_pairs(pairs, source="xuat_import")
+        entry_res = store.bulk_import_pairs(pairs, source="xuat_import", approvals=approvals)
         self.invalidate_translation_cache(project_id)
         self.invalidate_entry_cache(project_id)
         if entry_res["added"] or entry_res["updated"]:
@@ -961,7 +956,7 @@ class AppServices:
             info,
             app_root=self.app_root,
             project_id=project_id,
-            server_port=cfg.server_port,
+            server_port=self.listening_port or cfg.server_port,
             loader=target_loader,
             target_lang=cfg.target_lang,
             source_lang=eff_src_lang,
@@ -994,7 +989,7 @@ class AppServices:
             info,
             app_root=self.app_root,
             project_id=project_id,
-            server_port=cfg.server_port,
+            server_port=self.listening_port or cfg.server_port,
             loader=project.loader,
             target_lang=cfg.target_lang,
             source_lang=eff_src_lang,

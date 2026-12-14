@@ -176,10 +176,6 @@ def inspect_game_font_profile(
         b"InternalDynamicOS",
         b"m_SourceFontFilePath",
         b"GetOSInstalledFontNames",
-        b"TextElement",
-        b"UIDocument",
-        b"UILabel",
-        b"FairyGUI",
     )
 
     found: set[bytes] = set()
@@ -195,10 +191,13 @@ def inspect_game_font_profile(
             found = _scan_file_markers(meta_path, markers)
             if b"TMP_FontAsset" in found:
                 tmp_assembly = "Unity.TextMeshPro" if (ver and ver >= (2022, 0, 0)) else "Unity.TextMeshPro.dll"
-        # Detect actual UI frameworks compiled into IL2CPP metadata instead of blanket-disabling them
-        has_ui_elements = (b"UIDocument" in found) and (b"TextElement" in found)
-        has_ngui = b"UILabel" in found
-        has_fairygui = b"FairyGUI" in found
+        # CRITICAL STABILITY RULE: Never enable UIElements / NGUI / FairyGUI hooks on IL2CPP!
+        # Almost every Unity 2021/2022/6000 IL2CPP build includes UnityEngine.UIElementsModule in
+        # global-metadata.dat even when unused; enabling EnableUIElements=True on IL2CPP triggers
+        # Il2CppInterop/Harmony boot crashes, black screens, and fatal runtime exceptions.
+        has_ui_elements = False
+        has_ngui = False
+        has_fairygui = False
     else:
         managed = data_dir / "Managed"
         if managed.is_dir():
@@ -210,8 +209,14 @@ def inspect_game_font_profile(
                 for ac_name in ("Assembly-CSharp.dll", "Assembly-CSharp-firstpass.dll"):
                     ac_p = managed / ac_name
                     if (not has_ngui or not has_fairygui) and ac_p.is_file():
-                        ng_hits = _scan_file_markers(ac_p, (b"UILabel", b"FairyGUI"), max_bytes=24 * 1024 * 1024)
-                        has_ngui = has_ngui or (b"UILabel" in ng_hits)
+                        ng_hits = _scan_file_markers(
+                            ac_p,
+                            (b"UILabel", b"NGUIText", b"UIWidget", b"UIRect", b"FairyGUI"),
+                            max_bytes=24 * 1024 * 1024,
+                        )
+                        # Require NGUI core markers alongside UILabel so custom game scripts named UILabel don't false-trigger
+                        if b"UILabel" in ng_hits and (b"NGUIText" in ng_hits or b"UIWidget" in ng_hits or b"UIRect" in ng_hits):
+                            has_ngui = True
                         has_fairygui = has_fairygui or (b"FairyGUI" in ng_hits)
             tmp_dlls = sorted(
                 (p for p in managed.iterdir() if p.is_file() and p.suffix.lower() == ".dll" and ("textmeshpro" in p.name.lower() or p.name.lower() == "tmp.dll")),

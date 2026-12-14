@@ -262,7 +262,13 @@ def render_xuat_dict_text(
     exported = 0
     skipped_lossy = 0
 
+    from ul10n.core.quality import has_extra_paragraph
+
     for entry in entries:
+        if (entry.status == STATUS_TRANSLATED and not entry.locked and entry.source in ("xuat_live", "xuat_import")
+                and has_extra_paragraph(entry.original, entry.translation)):
+            skipped_lossy += 1
+            continue
         if entry.status not in (STATUS_TRANSLATED, STATUS_EDITED):
             continue
         if not entry.translation or entry.original in seen:
@@ -376,9 +382,11 @@ def prune_xuat_auto_file(auto_path: str | Path, managed_originals: set[str]) -> 
 
     kept: list[str] = []
     removed = 0
+    wrapped = {" ".join(key.split()) for key in managed_originals} if "\\r" in raw else set()
     for line in raw.splitlines():
         decoded = decode_xuat_line(line)
-        if decoded is not None and decoded[0] in managed_originals:
+        if decoded is not None and (decoded[0] in managed_originals or (
+                decoded[0].endswith("\r") and " ".join(decoded[0].split()) in wrapped)):
             removed += 1
             continue
         kept.append(line)

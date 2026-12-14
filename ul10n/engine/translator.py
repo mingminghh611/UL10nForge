@@ -10,6 +10,8 @@ Key optimizations:
 from __future__ import annotations
 
 import json
+import re
+from functools import lru_cache
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -30,6 +32,7 @@ from ul10n.core.quality import (
     GlossaryMatcher,
     apply_quote_style,
     check_translation_quality,
+    has_extra_paragraph,
     clean_model_output,
     extract_placeholders,
     is_noisy_context_line,
@@ -97,6 +100,42 @@ def _match_glossary(
     return compiled.match(source_text, limit=limit)
 
 
+_DESC_STOPWORDS = frozenset({
+    "there", "after", "while", "where", "these", "those", "their", "which",
+    "about", "every", "other", "under", "before", "should", "would", "could",
+    "because", "through", "between", "without", "during", "against", "since",
+    "until", "although", "however", "inside", "outside", "within", "across",
+    "along", "around", "behind", "below", "beside", "beyond", "still", "never",
+    "always", "maybe", "please", "thank", "thanks", "sorry", "hello", "welcome",
+})
+
+
+@lru_cache(maxsize=12)
+def _description_index(summary: str) -> tuple[str, dict[str, str]]:
+    """Index pasted store descriptions once, keeping inference independent of their length."""
+    index = {}
+    intro = ""
+    for paragraph in re.split(r"[\r\n]+|(?<=[.!?。！？])\s+", summary):
+        line = paragraph.strip()
+        if not line:
+            continue
+        intro = intro or line[:132]
+        for word in re.findall(r"[A-Za-z]{5,}", line):
+            low = word.casefold()
+            if word[0].isupper() and low not in _DESC_STOPWORDS:
+                index.setdefault(low, line[:132])
+    return intro, index
+
+
+def context_excerpt(context: GameContext, source: str) -> str:
+    intro, index = _description_index(context.summary)
+    for word in re.findall(r"[A-Za-z]{5,}", source):
+        match = index.get(word.casefold())
+        if match and match.casefold() not in source.casefold():
+            return match
+    return intro if intro and intro.casefold() not in source.casefold() else ""
+
+
 def build_translation_messages(
     source_text: str,
     *,
@@ -132,6 +171,11 @@ def build_translation_messages(
             if not minimal_mode:
                 if context.is_ready:
                     ctx_parts = [p.strip()[:96] for p in (context.genre, context.setting, context.style) if p and p.strip()]
+                    excerpt = context_excerpt(context, source_text)
+                    if excerpt:
+                        ctx_parts.append(excerpt)
+                    if context.notes:
+                        ctx_parts.append(context.notes[0][:64])
                     if ctx_parts:
                         lines.append("背景：" + " / ".join(ctx_parts))
                         has_ref = True
@@ -169,16 +213,15 @@ def build_translation_messages(
     # General instruction LLM (Qwen3.5 / DeepSeek / OpenAI / Gemini):
     # Keep `system` 100% invariant per game so llama-server KV cache & cloud Prompt Caching stay hot!
     sys_lines = [
-        f"你是中文游戏本地化译者，将游戏文本自然准确地译为{lang_name}：贴合语境与口吻，杜绝机翻腔；按钮菜单简洁干练；"
-        "严格保留占位符({0}/{{A}}/%s)、标记(⟦S0⟧)、富文本标签(<color=...>)、按键名与换行；"
-        "{{A}}/{{B}} 代表运行时动态数字，需原样保留并搭配自然中文量词；只输出译文不解释。",
+        f"将游戏文本译为{lang_name}。只输出当前句译文。保留占位符、标签、按键名和换行。菜单用简短措辞。",
     ]
     if context.is_ready:
+        intro, _ = _description_index(context.summary)
         ctx_bits = [
             context.genre,
             context.setting,
             context.style,
-            (context.summary[:60] if context.summary else ""),
+            intro,
         ]
         ctx_str = " / ".join(b[:96] for b in ctx_bits if b)
         if ctx_str:
@@ -188,12 +231,13 @@ def build_translation_messages(
 
     # Dynamic per-sentence hints go in `user` BEFORE `source_text` (source_text always stays on last line)
     user_parts: list[str] = []
+    if context.is_ready:
+        excerpt = context_excerpt(context, source_text)
+        intro, _ = _description_index(context.summary)
+        if excerpt and excerpt != intro:
+            user_parts.append("相关背景：" + excerpt)
     if glossary_hits:
         user_parts.append("术语：" + "，".join(f"{s}={t}" for s, t in glossary_hits))
-    if neighbors and not fix_hint:
-        user_parts.append("前文(勿译)：" + " / ".join(n[:80] for n in neighbors))
-    if short_ui and not fix_hint:
-        user_parts.append("要求：界面短词，尽量精炼为2~4字防溢出。")
     if fix_hint:
         user_parts.append("修正：" + fix_hint)
     if user_parts:
@@ -226,7 +270,7 @@ def _build_cloud_batch_messages(
             context.genre,
             context.setting,
             context.style,
-            (context.summary[:60] if context.summary else ""),
+            context_excerpt(context, " ".join(originals)),
         ]
         ctx_str = " / ".join(b[:96] for b in ctx_bits if b)
         if ctx_str:
@@ -366,7 +410,7 @@ class TranslationPipeline:
                     polluted = (
                         not existing.locked
                         and existing.status == STATUS_TRANSLATED
-                        and excl.match_output(original, existing.translation) is not None
+                        and (has_extra_paragraph(original, existing.translation) or excl.match_output(original, existing.translation) is not None)
                     )
                     if not polluted:
                         if source == "xuat_live" and existing.id:
@@ -427,7 +471,7 @@ class TranslationPipeline:
                 glossary_hits=hits,
                 context=ctx,
                 fix_hint=current_hint,
-                prev_originals=prev_originals,
+                prev_originals=None,
                 short_ui=short_ui,
                 minimal_mode=(attempt > 0 and is_hymt),
             )
@@ -466,7 +510,7 @@ class TranslationPipeline:
         note = last_check.note if last_check else "翻译未通过质量检查"
         entry = self.project_store.upsert_entry(
             original,
-            candidate,
+            "" if has_extra_paragraph(original, candidate) else candidate,
             status=STATUS_FAILED,
             source=source,
             quality_note=note,
@@ -536,7 +580,7 @@ class TranslationPipeline:
                     polluted = (
                         not existing.locked
                         and existing.status == STATUS_TRANSLATED
-                        and excl.match_output(orig, existing.translation) is not None
+                        and (has_extra_paragraph(orig, existing.translation) or excl.match_output(orig, existing.translation) is not None)
                     )
                     if not polluted:
                         _record(TranslationOutcome(existing, existing.translation, from_cache=True, ok=True))
@@ -614,6 +658,10 @@ class TranslationPipeline:
             try:
                 res = client.chat(messages, temperature=base_temp, max_tokens=batch_max_tokens)
                 parsed = extract_json_object(res.content)
+            except TimeoutError:
+                if live:
+                    raise
+                parsed = None
             except Exception:
                 if live:
                     raise
@@ -647,25 +695,28 @@ class TranslationPipeline:
                         _record(TranslationOutcome(upd, candidate, from_cache=False, ok=True))
                         continue
 
-                # Strict per-item fallback guarantees zero dropped or corrupted entries
-                if live:
-                    note = "批量响应缺失或译文未通过检查"
-                    upd = self.project_store.upsert_entry(
-                        e.original, "", status=STATUS_FAILED, source=e.source, quality_note=note,
+                # Strict per-item fallback guarantees zero dropped or corrupted entries (still bounded by live deadline)
+                try:
+                    oc = self.translate_one(
+                        e.original,
+                        client,
+                        source=e.source,
+                        force_retranslate=force_retranslate,
+                        context=ctx,
+                        glossary=glossary,
+                        glossary_matcher=matcher,
+                        exclusion_matcher=excl,
                     )
-                    _record(TranslationOutcome(upd, e.original, from_cache=False, ok=False, note=note))
-                    continue
-                oc = self.translate_one(
-                    e.original,
-                    client,
-                    source=e.source,
-                    force_retranslate=force_retranslate,
-                    context=ctx,
-                    glossary=glossary,
-                    glossary_matcher=matcher,
-                    exclusion_matcher=excl,
-                )
-                _record(oc)
+                    _record(oc)
+                except TimeoutError:
+                    if live:
+                        note = "批量响应缺失且单条补翻超时"
+                        upd = self.project_store.upsert_entry(
+                            e.original, "", status=STATUS_FAILED, source=e.source, quality_note=note,
+                        )
+                        _record(TranslationOutcome(upd, e.original, from_cache=False, ok=False, note=note))
+                    else:
+                        raise
 
         # Step 3: Execute chunks sequentially or concurrently up to user's cloud_concurrency!
         eff_workers = max(1, min(int(max_workers or 1), len(chunks), 20))

@@ -80,6 +80,7 @@ namespace UL10nForge.Endpoint
             // Eliminate TCP Nagle (40-200ms), HTTP 100-Continue extra RTT, and .NET's 2-conn loopback cap
             try
             {
+                ServicePointManager.Expect100Continue = false;
                 ServicePoint sp = ServicePointManager.FindServicePoint(uri);
                 if (sp != null)
                 {
@@ -120,10 +121,22 @@ namespace UL10nForge.Endpoint
             int expectLen = (expected != null && expected.Length > 0) ? expected.Length : 1;
 
             string[] parsed = DecodeTranslationsJson(data);
-            if (parsed == null || parsed.Length != expectLen)
+            if (parsed == null)
             {
-                context.Fail("Invalid translation response or item count.");
+                context.Fail("Invalid translation response from UL10nForge server.");
                 return;
+            }
+
+            if (parsed.Length != expectLen)
+            {
+                // Pad or trim safely using originals so XUnity never hits its 5-error translator shutdown
+                string[] fixedArr = new string[expectLen];
+                for (int i = 0; i < expectLen; i++)
+                {
+                    string fb = (expected != null && i < expected.Length) ? (expected[i] ?? "") : "";
+                    fixedArr[i] = (i < parsed.Length && !string.IsNullOrEmpty(parsed[i])) ? parsed[i] : fb;
+                }
+                parsed = fixedArr;
             }
 
             if (expectLen == 1)

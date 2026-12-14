@@ -224,7 +224,7 @@ class GameContext:
 
     @property
     def is_ready(self) -> bool:
-        return bool(self.genre or self.setting or self.summary or self.style)
+        return bool(self.genre or self.setting or self.summary or self.style or self.notes)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -252,9 +252,9 @@ class GameContext:
             setting=str(data.get("setting", "") or "").strip(),
             summary=str(data.get("summary", "") or "").strip(),
             style=str(data.get("style", "") or "").strip(),
-            characters=[s for s in (_fmt_item(x) for x in _as_list(data.get("characters"))) if s][:12],
-            terms=[s for s in (_fmt_item(x) for x in _as_list(data.get("terms"))) if s][:16],
-            notes=[s for s in (_fmt_item(x) for x in _as_list(data.get("notes"))) if s][:6],
+            characters=[s for s in (_fmt_item(x) for x in _as_list(data.get("characters"))) if s],
+            terms=[s for s in (_fmt_item(x) for x in _as_list(data.get("terms"))) if s],
+            notes=[s for s in (_fmt_item(x) for x in _as_list(data.get("notes"))) if s],
         )
 
 
@@ -267,6 +267,7 @@ class RoleEndpointConfig:
     model: str = ""
     temperature: float = 0.2
     max_tokens: int = 1024
+    local_model: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -292,6 +293,7 @@ class RoleEndpointConfig:
             mode=mode,
             base_url=str(data.get("base_url", "") or "").strip(),
             api_key=str(data.get("api_key", "") or "").strip(),
+            local_model=str(data.get("local_model") or "").strip(),
             model=str(data.get("model", "") or "").strip(),
             temperature=temp,
             max_tokens=max_toks,

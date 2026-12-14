@@ -217,10 +217,36 @@ class LlamaRuntimeManager:
         self._reaper_thread = threading.Thread(target=self._reaper_loop, daemon=True)
         self._reaper_thread.start()
 
+    def local_models(self) -> list[Path]:
+        return sorted((p for p in self.models_dir.glob("*.gguf") if p.is_file() and not p.is_symlink()),
+                      key=lambda p: p.name.casefold())
+
+    def selected_model(self, role: str, name: str) -> Path | None:
+        if name:
+            return next((p for p in self.local_models() if p.name == name), None)
+        return self.discover_model(role)
+
+    def remove_model(self, name: str, settings: AppSettings) -> None:
+        with self._lock:
+            path = next((p for p in self.local_models() if p.name == name), None)
+            if not path:
+                raise ValueError("模型文件不存在，请刷新列表")
+            path_resolved = path.resolve()
+            if self._starting or any(s.alive and s.model_path.resolve() == path_resolved for s in self._servers.values()):
+                raise RuntimeError("请先停止正在使用的本地模型")
+            if name in (settings.translate_role.local_model, settings.reason_role.local_model):
+                raise RuntimeError("请先将翻译和审校模型切换到自动选择或其他模型")
+            trash = self.models_dir / ".removed"
+            trash.mkdir(exist_ok=True)
+            target = trash / name
+            if target.exists():
+                target = trash / f"{time.time_ns()}-{name}"
+            path.rename(target)
+
     def discover_model(self, role: str) -> Path | None:
         if not self.models_dir.is_dir():
             return None
-        ggufs = sorted(self.models_dir.glob("*.gguf"), key=lambda p: p.name.casefold())
+        ggufs = self.local_models()
         if not ggufs:
             return None
         hints = _ROLE_HINTS.get(role, ())
@@ -272,6 +298,11 @@ class LlamaRuntimeManager:
     def status_snapshot(self, settings: AppSettings) -> dict[str, Any]:
         """Return clean, human-friendly runtime status (zero noisy technical clutter)."""
         with self._lock:
+            try:
+                self.resolve_server_binary(settings.hardware_mode)
+                local_available = True
+            except FileNotFoundError:
+                local_available = False
             roles_info: dict[str, Any] = {}
             for role in ("translate", "reason"):
                 cfg = self._role_cfg(settings, role)
@@ -285,7 +316,7 @@ class LlamaRuntimeManager:
                     }
                     continue
                 srv = self._servers.get(role)
-                model_path = self.discover_model(role)
+                model_path = self.selected_model(role, cfg.local_model)
                 if srv and srv.alive:
                     state = "ready"
                     backend = srv.backend
@@ -301,10 +332,11 @@ class LlamaRuntimeManager:
                 roles_info[role] = {
                     "mode": "local",
                     "state": state,
-                    "label": model_path.stem if model_path else "未安装模型",
+                    "label": srv.model_path.stem if srv and srv.alive else (model_path.stem if model_path else cfg.local_model or "未安装模型"),
                     "backend": backend,
                 }
             return {
+                "local_available": local_available,
                 "gpu_name": self._gpu_name or "",
                 "gpu_vendor": self._gpu_vendor or "",
                 "hardware_mode": settings.hardware_mode,
@@ -361,7 +393,7 @@ class LlamaRuntimeManager:
                 api_key,
                 model,
                 timeout=(12.0 if is_live_api else (16.0 if live else 90.0)),
-                max_retries=(0 if live else None),
+                max_retries=(1 if is_live_api else (0 if live else None)),
                 max_concurrency=eff_conc,
             )
             setattr(client, "_pooled", True)
@@ -424,6 +456,7 @@ class LlamaRuntimeManager:
             role,
             hardware_mode=settings.hardware_mode,
             parallel_slots=(local_conc if role == "translate" else 1),
+            local_model=cfg.local_model,
         )
         if pooled:
             return self._get_or_create_pooled_client(
@@ -455,6 +488,7 @@ class LlamaRuntimeManager:
         *,
         hardware_mode: str = "auto",
         parallel_slots: int | None = None,
+        local_model: str = "",
     ) -> ManagedServer:
         # Per-role startup mutex guarantees concurrent cold-start requests never spawn duplicate servers
         role_lock = self._role_locks.setdefault(role, threading.Lock())
@@ -463,8 +497,14 @@ class LlamaRuntimeManager:
             stale_srv: ManagedServer | None = None
             with self._lock:
                 srv = self._servers.get(role)
+                desired_model = self.selected_model(role, local_model)
                 if srv and srv.alive:
-                    if role != "translate" or parallel_slots is None or srv.parallel_slots == desired_slots:
+                    same_model = (
+                        desired_model is not None
+                        and srv.model_path.resolve() == desired_model.resolve()
+                    )
+                    if (same_model
+                            and (role != "translate" or parallel_slots is None or srv.parallel_slots == desired_slots)):
                         srv.last_used = time.monotonic()
                         return srv
                     # Parallel slot count changed by user: restart cleanly so llama-server applies new --parallel
@@ -479,7 +519,7 @@ class LlamaRuntimeManager:
                 self._terminate_proc_safely(stale_srv.process)
 
             with self._lock:
-                model_path = self.discover_model(role)
+                model_path = self.selected_model(role, local_model)
                 if model_path is None:
                     raise RuntimeError(f"models/ 目录下未找到 {role} 模型文件（.gguf）。")
                 exe, backend, gpu_layers = self.resolve_server_binary(hardware_mode)

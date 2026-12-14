@@ -182,7 +182,8 @@ def _build_xuat_config(
             "\n[UL10nForge]\n"
             f"Url={endpoint_url}\n"
             f"MaxConcurrency={eff_live_conc}\n"
-            "MaxBatchSize=12\n"
+            # XUAT waits for the slowest item. Do not queue twelve lines behind two local slots.
+            f"MaxBatchSize={min(4, eff_live_conc)}\n"
             "DelaySeconds=0.1\n"
             "\n[Custom]\n"
             f"Url={endpoint_url}\n"
@@ -211,10 +212,12 @@ def _build_xuat_config(
     #   or checking `maxVisibleCharacters == totalChars`!
     # - IgnoreVirtualTextSetterCallingRules=False on Mono (avoids conflicting with TextGetterCompatibilityMode),
     #   True on IL2CPP.
-    extra_fw = "True" if (enable_ui_elements if enable_ui_elements is not None else (not is_il2cpp)) else "False"
+    # Hard IL2CPP safety invariant: never enable UIElements / NGUI / FairyGUI / TextMesh hooks on IL2CPP,
+    # as Il2CppInterop Harmony patches on stripped/optional UI modules frequently cause boot crashes & black screens.
+    extra_fw = "False" if is_il2cpp else ("True" if (enable_ui_elements is None or enable_ui_elements) else "False")
     tm_fw = "True" if (enable_textmesh and not is_il2cpp) else "False"
-    ngui_fw = "True" if (enable_ngui if enable_ngui is not None else (not is_il2cpp)) else "False"
-    fairy_fw = "True" if (enable_fairygui if enable_fairygui is not None else (not is_il2cpp)) else "False"
+    ngui_fw = "False" if is_il2cpp else ("True" if (enable_ngui is None or enable_ngui) else "False")
+    fairy_fw = "False" if is_il2cpp else ("True" if (enable_fairygui is None or enable_fairygui) else "False")
     text_getter_compat = "False" if is_il2cpp else "True"
     ignore_virtual_setter = "True" if is_il2cpp else "False"
     return (
@@ -437,7 +440,7 @@ def _sync_fonts_and_guard(
             ensure_dual_schema_bundle(
                 bundle_src,
                 bundle_dst,
-                target_assembly=profile.tmp_assembly if _needs_legacy_bundle(profile) else "",
+                target_assembly=profile.tmp_assembly,
                 require_legacy_schema=_needs_legacy_bundle(profile),
             )
         rel = bundle_dst.relative_to(game_dir).as_posix()
@@ -759,7 +762,7 @@ def refresh_hook_config(
     Ensures AutoTranslatorConfig.ini reflects the latest safe IL2CPP/Unity-version rules and
     patches BepInEx.cfg (when managed by UL10nForge) to keep UnityLogListening=false.
     """
-    game_dir = Path(game_info.game_dir)
+    game_dir = Path(game_info.game_dir).resolve()
     if not game_dir.is_dir():
         return
     chosen_loader = (loader or game_info.recommended_loader or "bepinex").lower()
@@ -936,7 +939,7 @@ def build_standalone_patch_zip(
             ensure_dual_schema_bundle(
                 bundle_src,
                 staged_bundle,
-                target_assembly=profile.tmp_assembly if _needs_legacy_bundle(profile) else "",
+                target_assembly=profile.tmp_assembly,
                 require_legacy_schema=_needs_legacy_bundle(profile),
             )
             rel = f"{font_prefix}/{bundle_name}"

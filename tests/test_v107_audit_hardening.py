@@ -301,13 +301,34 @@ def test_unity_china_version_detection_and_forward_only_bundle_selection(tmp_pat
 
 
 def test_il2cpp_metadata_ui_toolkit_detection(tmp_path: Path):
+    """IL2CPP builds include UIElements/UILabel metadata even when unused; must stay disabled to prevent crashes/black screens."""
     game_dir = tmp_path / "UIToolkitIl2Cpp"
     meta = game_dir / "UIToolkitIl2Cpp_Data" / "il2cpp_data" / "Metadata" / "global-metadata.dat"
     meta.parent.mkdir(parents=True)
-    meta.write_bytes(b"\xaf\x1b\xb1\xfa" + b"\x00" * 64 + b"UnityEngine.UIElements.UIDocument\x00TextElement\x00")
+    meta.write_bytes(
+        b"\xaf\x1b\xb1\xfa"
+        + b"\x00" * 64
+        + b"UnityEngine.UIElements.UIDocument\x00TextElement\x00UILabel\x00FairyGUI\x00"
+    )
 
     compat = inspect_game_font_profile(game_dir, "il2cpp", "2022.3.20f1")
-    assert compat.has_ui_elements is True
+    assert compat.has_ui_elements is False
+    assert compat.has_ngui is False
+    assert compat.has_fairygui is False
+
+    from ul10n.core.hook_deployer import _build_xuat_config
+
+    ini = _build_xuat_config(
+        endpoint_url="http://127.0.0.1:18765/xuat/translate/p1",
+        fallback_tmp_font_rel="",
+        is_il2cpp=True,
+        enable_ui_elements=True,
+        enable_ngui=True,
+        enable_fairygui=True,
+    )
+    assert "EnableUIElements=False" in ini
+    assert "EnableNGUI=False" in ini
+    assert "EnableFairyGUI=False" in ini
 
 
 def test_dual_loader_conflict_blocked(tmp_path: Path):
@@ -386,10 +407,11 @@ def test_v107_csharp_dlls_contain_sc_probe_and_il2cpp_gc_rooting():
     ):
         raw = (fg_dir / name).read_bytes()
         assert VERSION.encode("ascii") in raw
-        assert b"RunIncrementalFontAssetPass" in raw
+        # Zero additive-scene FindObjectsOfTypeAll overhead / stutter regression
+        assert b"RunIncrementalFontAssetPass" not in raw
         if "IL2CPP" in name:
             assert b"_sceneLoadedIl2Cpp" in raw
-            assert "onBeforeRender".encode("utf-16le") in raw
+            assert "willRenderCanvases".encode("utf-16le") in raw
         if "Mono" in name:
             assert b"v2.0.50727" in raw
             assert b"System.Core" not in raw
@@ -554,3 +576,98 @@ def test_web_frontend_assets_and_security_headers(tmp_path: Path):
         assert "prefers-reduced-motion" in r_css.text
         assert "radial-gradient" not in r_css.text
         assert "backdrop-filter" not in r_css.text
+
+
+def test_v107_stability_and_audit_hardening_regressions(tmp_path: Path):
+    """Regression suite for game-crash/black-screen fixes, live reliability, DB repair, and UI contracts."""
+    from ul10n.core.models import STATUS_EDITED
+    from ul10n.core.text_scanner import _DISPLAY_SCRIPTS, _looks_like_noise_display
+    from ul10n.engine.llm_client import LLMClient
+    from ul10n.engine.translator import _description_index
+    import time
+
+    # 1. Static scanner hardening: never scrape generic UILabel scripts, Smart Strings, or engine tokens
+    assert "UILabel" not in _DISPLAY_SCRIPTS
+    for noisy in (
+        "{0:plural:1 item|{} items}",
+        "{count:choose(1|2):one|two}",
+        "EventSystem",
+        "Main Camera",
+        "1920x1080",
+        "Direct3D 11",
+        "Default",
+        "Packages/com.unity.ugui/Runtime",
+    ):
+        assert _looks_like_noise_display(noisy) is True, f"Expected noise filter to reject {noisy!r}"
+    assert _looks_like_noise_display("Press E to open the door") is False
+
+    # 2. _description_index ignores common English sentence-start stopwords
+    _intro, idx = _description_index("There is a secret. While exploring, Raven unlocks the gate.")
+    assert "there" not in idx
+    assert "while" not in idx
+    assert "raven" in idx
+
+    # 3. LLMClient propagates TimeoutError directly without wrapping in RuntimeError
+    cli = LLMClient("http://127.0.0.1:1", max_retries=2)
+    try:
+        with cli.deadline(time.monotonic() - 1.0):
+            with pytest.raises(TimeoutError):
+                cli.chat([{"role": "user", "content": "Hello"}])
+    finally:
+        cli.close()
+
+    # 4. DB repair_dialogue handles 3-paragraph, whitespace-blank-line & xuat_import entries;
+    #    bulk_import_pairs allows approved bundle entry to upgrade unlocked AI entry
+    store = ProjectStore(tmp_path / "repair.db")
+    try:
+        store.upsert_entry("Hello there.", "前文1\n \n前文2\n\n你好呀。", source="xuat_import")
+        assert store.repair_dialogue() == {"corrections": 1, "duplicates": 0}
+        res_rep = store.repair_dialogue(apply=True)
+        assert res_rep["corrections"] == 1
+        assert store.get_by_original("Hello there.").translation == "你好呀。"
+
+        store.upsert_entry("Start Game", "旧机翻开始", source="xuat_live", status=STATUS_TRANSLATED, locked=False)
+        imp = store.bulk_import_pairs(
+            [("Start Game", "开始游戏")],
+            source="xuat_import",
+            approvals={"Start Game": (STATUS_EDITED, True)},
+        )
+        assert imp["updated"] == 1
+        row = store.get_by_original("Start Game")
+        assert row.translation == "开始游戏" and row.locked is True and row.status == STATUS_EDITED
+    finally:
+        store.close()
+
+    # 5. API pick-folder accepts empty JSON {} without 422, and live_cache_hits works with active exclusion rules
+    app = create_app(app_root=APP_ROOT, data_dir=tmp_path / "api_data")
+    svc = app.state.services
+    with TestClient(app) as client:
+        with patch("ul10n.server.app._pick_folder_native", return_value=""):
+            r_pick = client.post("/api/projects/pick-folder", json={})
+            assert r_pick.status_code == 200
+            assert r_pick.json() == {"path": "", "cancelled": True}
+
+        game_dir = tmp_path / "ExclGame"
+        game_dir.mkdir()
+        proj, _ = svc.open_game_dir(str(game_dir))
+        st = svc.project_store(proj.id)
+        svc.save_exclusion_rules(proj.id, ["BLOCKED_KEY"], [])
+        ent_ok = st.upsert_entry("Open Door", "开门", status=STATUS_TRANSLATED, source="xuat_live")
+        ent_locked = st.upsert_entry("BLOCKED_KEY", "已锁人工译文", status=STATUS_TRANSLATED, source="xuat_live", locked=True)
+        svc.put_cached_entry(proj.id, ent_ok)
+        svc.put_cached_entry(proj.id, ent_locked)
+        svc.get_live_exclusion_matcher(proj.id)
+        svc._legacy_tmp_cache[proj.id] = False
+        # Non-excluded entry hits zero-SQLite hot cache even though exclusion rules exist
+        assert svc.live_cache_hits(proj.id, ["Open Door"]) == ["开门"]
+        # Locked entry matching source exclusion rule keeps its translation without overwrite/SSE spam
+        r_locked = client.get(f"/xuat/translate/{proj.id}", params={"text": "BLOCKED_KEY"})
+        assert r_locked.status_code == 200
+        assert r_locked.text == "已锁人工译文"
+
+    # 6. Frontend regression guards: afterSave never intercepts undo/skip/exclude, sticky header overflow visible
+    js_txt = (APP_ROOT / "ul10n" / "web" / "app.js").read_text(encoding="utf-8")
+    css_txt = (APP_ROOT / "ul10n" / "web" / "styles.css").read_text(encoding="utf-8")
+    assert 'ev.target.closest(".btn-term-row, .btn-retrans-row")' in js_txt
+    assert "showQuick(null);" in js_txt
+    assert ".editor-list-card { padding: 0; overflow: visible; }" in css_txt

@@ -1,6 +1,7 @@
 """Assemble and verify local distribution packages; never publish them."""
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -14,17 +15,33 @@ SEVEN = Path(r"C:\Program Files\7-Zip\7z.exe")
 VERSION = "1.0.7"
 NAME = f"UL10nForge-v{VERSION}"
 NOTES = f"docs/RELEASE_NOTES_v{VERSION}.md"
-EXCLUDE = {"__pycache__", ".pytest_cache", ".git", ".serena"}
-UPDATE = """关闭游戏和 UL10nForge，把本包解压到原启动脚本所在目录，覆盖同名文件。
-启动工作台后从工作台重新启动游戏，更新插件和字体。保留原模型、运行环境和个人项目。
-详情见 docs/RELEASE_NOTES_v1.0.7.md。
+EXCLUDE = {"__pycache__", ".pytest_cache", ".git", ".serena", ".removed"}
+MODELS = {"Hy-MT3-1.8B-Q8_0.gguf", "Qwen3.5-4B-Q4_K_M.gguf"}
+UPDATE = """UL10nForge 1.0.7 修订版 2
+
+已安装旧版：退出游戏和后台，将 UpdatePatch.zip 解压到启动脚本所在目录，覆盖同名文件。
+首次安装：只用在线接口选 Core.zip，离线使用请将 Full.7z 的 3 卷放在一起，解压 .001。
+双击 启动UL10nForge.bat。在工作台重新启动游戏，刷新插件配置。
+
+修复选择游戏目录无响应、实时对白混入前文、保存时点击操作丢失、工程包导入丢失手改状态。
+工作台可快速校对，Ctrl+S 保存。游戏语境支持长篇英文介绍。设置中可增删并分别选择本地 GGUF 模型。
+旧版串译请先导出工程，再点击“整理串译”。查看数量后确认。重新启动游戏加载词典。
+详细说明见 docs/RELEASE_NOTES_v1.0.7.md。
 """
 
 
 def collect(*folders):
-    return {p.relative_to(ROOT).as_posix() for folder in folders
-            for p in (ROOT / folder).rglob("*") if p.is_file()
-            and not EXCLUDE.intersection(p.parts) and p.suffix.lower() not in {".pyc", ".pyo", ".log", ".db"}}
+    selected = set()
+    for folder in folders:
+        paths = ((ROOT / folder / name for name in MODELS) if folder == "models"
+                 else (ROOT / folder).rglob("*"))
+        for p in paths:
+            rel = p.relative_to(ROOT)
+            if (not p.is_file() or p.is_symlink() or EXCLUDE.intersection(rel.parts)
+                    or p.suffix.lower() in {".pyc", ".pyo", ".log", ".db", ".part", ".tmp", ".bak"}):
+                continue
+            selected.add(rel.as_posix())
+    return selected
 
 
 def make_zip(dest, names, update=False):
@@ -48,8 +65,10 @@ def make_zip(dest, names, update=False):
     print(dest.name, "testzip + extracted", len(names), "matched", flush=True)
 
 
-def build():
-    DIST.mkdir(exist_ok=True)
+def build(dest=DIST):
+    dest.mkdir(exist_ok=True, parents=True)
+    if any(dest.glob(NAME + "-*")):
+        raise FileExistsError(f"输出目录已有同版本产物，请指定新目录：{dest}")
     patch = collect("ul10n", "docs") | {
         "README.md", NOTES, "启动UL10nForge.bat", "main.py", "requirements.txt",
         "fonts/TMP_Font_AssetBundles/manifest.json", "BepInEx-LICENSE.txt", "XUnity.AutoTranslator-LICENSE.txt",
@@ -59,7 +78,7 @@ def build():
     assert len([p for p in full if p.endswith(".gguf")]) == 2
     assert len([p for p in full if p.endswith("llama-server.exe")]) == 2
     assert len([p for p in patch if p.endswith(".dll")]) == 4
-    with tempfile.TemporaryDirectory(dir=DIST) as temp:
+    with tempfile.TemporaryDirectory(dir=dest) as temp:
         stage = Path(temp)
         files = stage / "files.txt"
         files.write_text("\n".join(sorted(full)) + "\n", encoding="utf-8")
@@ -88,10 +107,16 @@ def build():
                 digest = hashlib.file_digest(fp, "sha256").hexdigest()
             report[package.name] = dict(bytes=package.stat().st_size, sha256=digest)
         for package in [patchfile, corefile, *parts]:
-            package.replace(DIST / package.name)
-        (DIST / "packages.json").write_text(json.dumps(report, indent=2))
+            package.rename(dest / package.name)
+        (dest / "packages.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+        (dest / "SHA256SUMS.txt").write_text(
+            "".join(f"{info['sha256']}  {name}\n" for name, info in report.items()), encoding="ascii"
+        )
+        (dest / "更新说明.txt").write_text(UPDATE, encoding="utf-8-sig")
         print("Verified", len(full), "full package files", flush=True)
 
 
 if __name__ == "__main__":
-    build()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output", type=Path, default=DIST)
+    build(parser.parse_args().output.resolve())

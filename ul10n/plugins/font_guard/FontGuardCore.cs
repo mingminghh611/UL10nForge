@@ -138,64 +138,20 @@ namespace UL10nForge.FontGuard
         public static void RunSceneLoadedPass(bool isAdditive)
         {
             if (_config == null) return;
-            DateTime now = DateTime.UtcNow;
-            // CRITICAL PERF FIX ("走路卡顿"): On additive map-chunk loads once TMP is healthy,
-            // NEVER run FindObjectsOfType scene component scans — only run a throttled, cached
-            // asset-only pass so dynamically streamed UI/dialogue fonts still get CJK fallbacks.
+            // CRITICAL STABILITY & PERF FIX ("走路卡顿" + async streaming safety):
+            // Open-world / 3D Unity games stream map chunks via LoadSceneMode.Additive while the player moves.
+            // Never call FindObjectsOfTypeAll / mutate font lists during additive chunk streaming once TMP is healthy!
             if (isAdditive && IsTmpHealthy)
             {
-                if ((now - _lastScenePassUtc).TotalSeconds < 4.0) return;
-                _lastScenePassUtc = now;
-                RunIncrementalFontAssetPass();
                 return;
             }
+            DateTime now = DateTime.UtcNow;
             if (IsTmpHealthy && (now - _lastScenePassUtc).TotalSeconds < 2.5)
             {
                 return;
             }
             _lastScenePassUtc = now;
             RunGuardPass(false);
-        }
-
-        private static void RunIncrementalFontAssetPass()
-        {
-            try
-            {
-                if (ManagedTmpFallbacks.Count > 0)
-                {
-                    Type tmpFontType = FindType("TMPro.TMP_FontAsset");
-                    if (tmpFontType != null)
-                    {
-                        List<object> allFonts = FindAllLoadedObjects(tmpFontType);
-                        for (int i = 0; i < allFonts.Count; i++)
-                        {
-                            object gameFont = allFonts[i];
-                            if (IsUnityNull(gameFont) || IsManagedTmpFont(gameFont)) continue;
-                            int fid = GetUnityInstanceId(gameFont);
-                            if (fid != 0 && PatchedFontIds.ContainsKey(fid)) continue;
-                            object perList = GetOrInitPerFontFallbackList(gameFont);
-                            if (perList != null)
-                            {
-                                bool anyHere = false;
-                                for (int j = 0; j < ManagedTmpFallbacks.Count; j++)
-                                {
-                                    object mf = ManagedTmpFallbacks[j];
-                                    if (!IsUnityNull(mf) && ListAddItem(perList, mf)) anyHere = true;
-                                }
-                                if (fid != 0 && (anyHere || ListContainsUnityObj(perList, ManagedTmpFallbacks[0])))
-                                {
-                                    PatchedFontIds[fid] = true;
-                                }
-                            }
-                        }
-                    }
-                }
-                if (_config.EnableUiToolkit) GuardUiToolkit();
-                if (_config.EnableLegacyTextFix) PatchLoadedUnityFontFallbacks();
-            }
-            catch
-            {
-            }
         }
 
         public static bool IsAdditiveLoadMode(object mode)
@@ -2285,28 +2241,7 @@ namespace UL10nForge.FontGuard
                 object ts = settingsList[i];
                 if (IsUnityNull(ts)) continue;
                 Type curTsType = ts.GetType();
-                object fb = GetPropOrField(ts, curTsType, "fallbackFontAssets")
-                    ?? GetPropOrField(ts, curTsType, "m_FallbackFontAssets");
-                if (fb == null)
-                {
-                    Type listType = GetMemberValueType(curTsType, "m_FallbackFontAssets", false)
-                        ?? GetMemberValueType(curTsType, "fallbackFontAssets", false);
-                    if (listType != null)
-                    {
-                        try
-                        {
-                            object created = Activator.CreateInstance(listType);
-                            if (SetPropOrField(ts, curTsType, "m_FallbackFontAssets", created)
-                                || SetPropOrField(ts, curTsType, "fallbackFontAssets", created))
-                            {
-                                fb = created;
-                            }
-                        }
-                        catch
-                        {
-                        }
-                    }
-                }
+                object fb = GetPropOrField(ts, curTsType, "fallbackFontAssets");
                 if (fb != null) ListAddItem(fb, _managedUiToolkitFont);
             }
 
@@ -2767,28 +2702,17 @@ namespace UL10nForge.FontGuard
                     char cjk = FindFirstCjkChar(txt);
                     if (cjk == '\0') continue;
                     object curFont = GetPropOrField(lbl, uiLabelType, "trueTypeFont");
-                    if (!IsUnityNull(curFont))
-                    {
-                        if (UnityFontSupportsCjk(curFont, fontType, hasCharMi, cjk)) continue;
-                    }
-                    else
-                    {
-                        // NGUI bitmapFont fallback: if UILabel uses a bitmap font (trueTypeFont == null),
-                        // check if bitmapFont is present and switch to dynamic trueTypeFont for CJK rendering.
-                        object bmp = GetPropOrField(lbl, uiLabelType, "bitmapFont");
-                        if (IsUnityNull(bmp)) continue;
-                    }
+                    // Only patch UILabels already using a trueTypeFont; never null out NGUI bitmapFont
+                    // (clearing bitmapFont breaks game scripts/shaders/atlases referencing it -> NRE).
+                    if (IsUnityNull(curFont)) continue;
+                    if (UnityFontSupportsCjk(curFont, fontType, hasCharMi, cjk)) continue;
                     int fsize = 24;
                     object fsObj = GetPropOrField(lbl, uiLabelType, "fontSize");
                     if (fsObj != null) { try { fsize = Convert.ToInt32(fsObj); } catch { } }
                     object osFont = GetOrCreateOsFont(fontType, fsize);
                     if (!IsUnityNull(osFont))
                     {
-                        if (SetPropOrField(lbl, uiLabelType, "trueTypeFont", osFont) &&
-                            IsUnityNull(curFont) && !IsUnityNull(GetPropOrField(lbl, uiLabelType, "trueTypeFont")))
-                        {
-                            SetPropOrField(lbl, uiLabelType, "bitmapFont", null);
-                        }
+                        SetPropOrField(lbl, uiLabelType, "trueTypeFont", osFont);
                     }
                 }
             }

@@ -78,7 +78,7 @@ async function request(path, options) {
     ...(options.headers || {}),
   };
   const init = { ...options, headers };
-  if (init.body && typeof init.body !== "string") {
+  if (init.body && typeof init.body !== "string" && !(init.body instanceof Blob)) {
     init.body = JSON.stringify(init.body);
   }
   const resp = await fetch(path, init);
@@ -285,11 +285,10 @@ function applySoundUI(enabled) {
 
 function applyReasoningMode(disabled) {
   const off = Boolean(disabled);
-  const heroGrid = $("#wb-hero-grid");
-  if (heroGrid) heroGrid.classList.toggle("no-context", off);
+  $("#btn-infer-context").hidden = off;
 
   const ctxCard = $("#wb-context-card");
-  if (ctxCard) ctxCard.hidden = off;
+  if (ctxCard) ctxCard.hidden = false;
 
   const directPill = $("#wb-direct-pill");
   if (directPill) directPill.hidden = !off;
@@ -314,7 +313,7 @@ function applyReasoningMode(disabled) {
   if (apiRs) apiRs.hidden = off;
 
   const clearCtxWrap = $("#clear-context-wrap");
-  if (clearCtxWrap) clearCtxWrap.hidden = off;
+  if (clearCtxWrap) clearCtxWrap.hidden = false;
 
   const navLbl = $("#nav-editor-label");
   if (navLbl) navLbl.textContent = off ? "译文编辑" : "译文审校";
@@ -410,6 +409,7 @@ function showReloadBanner(show, text = "") {
 /* ── Navigation ────────────────────────────────────────────────────── */
 
 function switchTab(tab) {
+  if (state.tab !== tab) $(".content").scrollTop = 0;
   state.tab = tab;
   $$(".nav-item").forEach((btn) => btn.classList.toggle("active", btn.dataset.tab === tab));
 
@@ -429,6 +429,7 @@ function switchTab(tab) {
   }
   if (tab === "glossary") loadGlossaryView();
   if (tab === "settings") renderSettings();
+  if (tab === "workbench" && hasProject) renderLiveFeed();
 }
 
 /* ── Data Loading & Rendering ──────────────────────────────────────── */
@@ -455,6 +456,7 @@ async function bootstrap() {
   renderRuntime();
   renderSettings();
 
+  if (!$("#model-library").hidden) await updateModels(() => api("/api/local-models"));
   state.projects = projRes.projects || [];
   renderProjectSelector();
 
@@ -496,14 +498,20 @@ function renderProjectSelector() {
 }
 
 async function selectProject(projectId) {
+  if (state.project?.id !== projectId && quickDirty() && !confirm("当前译文尚未保存，放弃修改并切换游戏？")) {
+    renderProjectSelector();
+    return;
+  }
   const reqSeq = ++_projReqSeq;
   try {
     const [data, recent] = await Promise.all([
       api(`/api/projects/${encodeURIComponent(projectId)}`),
-      api(`/api/projects/${encodeURIComponent(projectId)}/entries?limit=12`),
+      api(`/api/projects/${encodeURIComponent(projectId)}/entries?limit=32&source=${$("#feed-only-live").checked ? "live" : "all"}`),
     ]);
     if (reqSeq !== _projReqSeq) return;
     if (state.project?.id !== projectId) {
+      pinnedEntry = null;
+      showQuick(null);
       ++_entriesReqSeq;
       ++_glossaryReqSeq;
       $("#editor-list").replaceChildren();
@@ -522,6 +530,7 @@ async function selectProject(projectId) {
     renderProjectSelector();
     renderWorkbench();
     switchTab(state.tab);
+    return true;
   } catch (err) {
     if (reqSeq !== _projReqSeq) return;
     renderProjectSelector();
@@ -685,69 +694,164 @@ function renderContextCard() {
   const terms = (ctx.terms || []).slice(0, 8);
   if (syncBtn) syncBtn.hidden = !(chars.length || terms.length);
 
-  const hasInfo = Boolean(ctx.genre || ctx.setting || ctx.summary || ctx.style);
+  const hasInfo = Boolean(ctx.genre || ctx.setting || ctx.summary || ctx.style || terms.length || chars.length || ctx.notes?.length);
   if (!hasInfo) {
-    box.innerHTML = `<p class="muted-hint">尚未生成语境档案。点击「自动识别」将根据游戏文本归纳类型、文风与专名。</p>`;
+    box.innerHTML = `<p class="muted-hint">可粘贴英文简介，设置角色译名和翻译要求。</p>`;
     return;
   }
   const tags = [ctx.genre, ctx.setting, ctx.style].filter(Boolean);
+  const notes = (ctx.notes || []).slice(0, 4);
   box.innerHTML = `
     <div class="ctx-tags">${tags.map((t) => `<span class="ctx-tag">${escapeHtml(t)}</span>`).join("")}</div>
-    ${ctx.summary ? `<p class="ctx-summary">${escapeHtml(ctx.summary)}</p>` : ""}
+    ${ctx.summary ? `<p class="ctx-summary">${escapeHtml(ctx.summary.slice(0, 155)) + (ctx.summary.length > 155 ? "…" : "")}</p>` : ""}
     ${chars.length ? `<div class="muted-hint">角色：${escapeHtml(chars.join("、"))}</div>` : ""}
     ${terms.length ? `<div class="ctx-terms-wrap">${terms.map((t) => `<span class="ctx-term-chip">${escapeHtml(t)}</span>`).join("")}</div>` : ""}
+    ${notes.length ? `<div class="muted-hint">要点：${escapeHtml(notes.join("；"))}</div>` : ""}
   `;
+}
+
+let quick = null;
+let pinnedEntry = null;
+let feedPointer = false;
+
+function quickDirty() {
+  return quick && $("#quick-translation").value !== quick.translation;
+}
+
+function showQuick(entry, focus = false) {
+  quick = entry ? { ...entry, pid: state.project.id } : null;
+  const ta = $("#quick-translation");
+  ta.disabled = !quick || quick.status === "skipped";
+  ta.value = quick?.translation || "";
+  $("#quick-original").textContent = quick?.original || "选择词条，在此修改译文。";
+  $("#quick-state").textContent = quick ? STATUS_LABELS[quick.status] : "";
+  $("#btn-quick-editor").disabled = !quick;
+  $("#btn-quick-save").disabled = ta.disabled;
+  $$(".feed-row").forEach(row => row.classList.toggle("current", Number(row.dataset.id) === quick?.id));
+  if (focus) {
+    if (!ta.disabled) {
+      ta.focus();
+    } else if ($("#live-feed")?.contains(document.activeElement)) {
+      // Avoid leaving focus trapped inside #live-feed when clicking a skipped row (would freeze live updates)
+      $("#btn-quick-editor")?.focus();
+    }
+  }
 }
 
 function renderLiveFeed() {
   const box = $("#live-feed");
-  if (!state.liveFeed.length) {
-    box.innerHTML = `<div class="feed-empty">接入游戏并启动后，画面中出现的文本会自动实时翻译并显示在这里；点击任意一条即可立即修改译文。</div>`;
-    return;
+  if (feedPointer || box.contains(document.activeElement)) return;
+  const liveOnly = $("#feed-only-live").checked;
+  const liveKeys = new Set(state.liveFeed.filter(e => e.source === "xuat_live").map(e => e.original.trim().replace(/\s+/g, " ")));
+  const rows = state.liveFeed.filter(e => {
+    if (liveOnly) return e.source === "xuat_live";
+    return !(e.source === "xuat_import" && e.original.endsWith("\r") && liveKeys.has(e.original.trim().replace(/\s+/g, " ")));
+  }).slice(0, 24);
+  const same = rows.find(e => e.id === quick?.id);
+  if (!quick || (!quickDirty() && document.activeElement !== $("#quick-translation"))) {
+    showQuick(same || rows[0]);
   }
-  box.innerHTML = state.liveFeed
-    .slice(0, 12)
-    .map((item) => {
-      const isNew = state.freshEntryIds.has(item.id);
-      const stLabel = STATUS_LABELS[item.status] || item.status || "";
-      return `
-        <div class="feed-row ${isNew ? "is-new" : ""}" tabindex="0" role="button" data-orig="${escapeHtml(item.original)}">
-          <span class="feed-orig">${escapeHtml(item.original)}</span>
-          <span class="feed-tr">${escapeHtml(item.translation || "（等待译文）")}</span>
-          <span class="badge ${item.source === "xuat_live" ? "live" : "static"}">${item.source === "xuat_live" ? "实时" : "静态"}</span>
-          <span class="badge ${escapeHtml(item.status)}">${escapeHtml(stLabel)}</span>
-        </div>
-      `;
-    })
-    .join("");
+  box.innerHTML = rows.map(item => {
+    const label = item.source === "xuat_live" ? "实时" : item.source === "xuat_import" ? "导入" : "静态";
+    return `<button type="button" class="feed-row ${item.id === quick?.id ? "current" : ""}" data-id="${item.id}">
+      <span class="feed-orig">${escapeHtml(item.original)}</span>
+      <span class="feed-tr">${escapeHtml(item.translation || "—")}</span>
+      <span class="badge">${label}</span>
+      <span class="badge ${escapeHtml(item.status)}">${escapeHtml(STATUS_LABELS[item.status] || item.status)}</span>
+    </button>`;
+  }).join("") || '<div class="feed-empty">' + (liveOnly ? "还没有实时词条" : "启动游戏或导入词条后，在这里校对译文。") + '</div>';
+  state.freshEntryIds.clear();
+}
 
-  if (state.freshEntryIds.size) {
-    setTimeout(() => state.freshEntryIds.clear(), 1200);
-  }
+function openEditor(id = null) {
+  pinnedEntry = id;
+  Object.assign(state.editor, {offset: 0, search: "", status: "all", source: "all", extraFilter: ""});
+  $("#editor-search").value = "";
+  $("#editor-search").placeholder = id ? "正在查看词条 #" + id + " · 输入关键词重新搜索" : "搜索原文或译文… (按 / 聚焦)";
+  $$("#editor-sources button,#editor-filters .pill,#editor-extra-filters .pill").forEach(b =>
+    b.classList.toggle("active", b.dataset.status === "all" || b.dataset.source === "all" || b.dataset.extra === ""));
+  switchTab("editor");
+}
 
-  const openFeedRow = (row) => {
-    sfx.tap();
-    state.editor.search = row.dataset.orig || "";
-    state.editor.source = "all";
-    state.editor.status = "all";
-    state.editor.extraFilter = "";
-    state.editor.offset = 0;
-    $("#editor-search").value = state.editor.search;
-    $$("#editor-sources button").forEach((b) => b.classList.toggle("active", b.dataset.source === "all"));
-    $$("#editor-filters .pill").forEach((b) => b.classList.toggle("active", b.dataset.status === "all"));
-    $$("#editor-extra-filters .pill").forEach((b) => b.classList.toggle("active", b.dataset.extra === ""));
-    switchTab("editor");
-  };
-
-  $$(".feed-row").forEach((row) => {
-    row.addEventListener("click", () => openFeedRow(row));
-    row.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter" || ev.key === " ") {
-        ev.preventDefault();
-        openFeedRow(row);
-      }
-    });
+function bindWorkbench() {
+  const ta = $("#quick-translation");
+  window.addEventListener("beforeunload", ev => {
+    if (quickDirty() || $(".entry-textarea.dirty")) {
+      ev.preventDefault();
+      ev.returnValue = "";
+    }
   });
+  ta.addEventListener("input", () => {
+    $("#quick-state").textContent = quickDirty() ? "未保存" : STATUS_LABELS[quick.status];
+  });
+  ta.addEventListener("keydown", (ev) => {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+      ev.preventDefault();
+      $("#btn-quick-save")?.click();
+    }
+  });
+  const feed = $("#live-feed");
+  feed.addEventListener("pointerdown", () => { feedPointer = true; });
+  for (const ev of ["pointerup", "pointercancel"]) document.addEventListener(ev, () => { feedPointer = false; });
+  feed.addEventListener("click", ev => {
+    const row = ev.target.closest(".feed-row");
+    if (!row) return;
+    const item = state.liveFeed.find(e => e.id === Number(row.dataset.id));
+    if (!item) return toast("列表已更新，请重新选择", "err");
+    if (quickDirty() && quick.id === item.id) return ta.focus();
+    if (quickDirty() && !confirm("放弃当前未保存的译文？")) return;
+    showQuick(item, true);
+    if (innerWidth < 961) $(".inspector").scrollIntoView({block:"center"});
+  });
+  $("#feed-only-live").onchange = () => {
+    renderLiveFeed();
+    scheduleLiveSync({immediate: true});
+  };
+  $("#btn-quick-editor").onclick = () => {
+    if (quickDirty()) return toast("请先保存当前译文", "err");
+    if (quick) openEditor(quick.id);
+  };
+  $("#btn-quick-save").onclick = async () => {
+    const target = quick;
+    if (!target || ta.disabled || ta.readOnly) return;
+    if (!ta.value.trim()) return toast("请先输入译文", "err");
+    if (!quickDirty()) return toast("译文没有变化");
+    ta.readOnly = true;
+    $("#quick-state").textContent = "正在保存…";
+    try {
+      const result = await api(`/api/projects/${target.pid}/entries/${target.id}`, {method:"PATCH", body:{translation:ta.value}});
+      if (state.project?.id !== target.pid) return;
+      if (quick?.id === target.id) showQuick(result.entry);
+      state.liveFeed = [result.entry, ...state.liveFeed.filter(e => e.id !== target.id)];
+      state.stats = result.stats;
+      renderWorkbench();
+      toast("译文已保存");
+    } catch (err) {
+      $("#quick-state").textContent = "保存失败";
+      toast(err.message, "err");
+    } finally { ta.readOnly = false; }
+  };
+  $("#btn-repair-dialogue").onclick = async ev => {
+    const btn = ev.currentTarget;
+    const pid = state.project.id;
+    const url = `/api/projects/${pid}/dialogue-repair`;
+    btn.disabled = true;
+    btn.textContent = "正在检查…";
+    try {
+      const {duplicates, corrections} = await api(url, {method:"POST"});
+      if (pid !== state.project?.id) return;
+      if (!duplicates && !corrections) return toast("没有发现旧版串译或重复导入");
+      if (quickDirty()) return toast("请先保存正在校对的译文", "err");
+      if (!confirm(`发现 ${corrections} 条疑似串译和 ${duplicates} 条重复导入。\n保留实时译文最后一段，合并重复项。手改和锁定的词条保持不变。可在编辑器还原原译。继续吗？`)) return;
+      await api(url + "?apply=true", {method:"POST"});
+      if (pid === state.project?.id) {
+        showQuick(null);
+        scheduleLiveSync({immediate:true});
+        toast("整理完成。已运行的游戏请退出后重新启动。");
+      }
+    } catch (err) { toast(err.message, "err"); }
+    finally { btn.disabled = false; btn.textContent = "整理串译…"; }
+  };
 }
 
 function renderRuntime() {
@@ -756,6 +860,14 @@ function renderRuntime() {
   const tr = rt.roles?.translate || {};
   const rs = rt.roles?.reason || {};
 
+  const missingRuntime = rt.local_available === false;
+  const online = tr.mode === "api";
+  $("#local-unavailable").hidden = !missingRuntime;
+  $("#model-process-hint").textContent = online ? "在线模式无需启动本地进程" :
+    missingRuntime ? "请安装完整包，或在翻译引擎中选择在线 API" : "管理本地模型的内存占用";
+  $("#btn-warm-tr").disabled = online || missingRuntime || ["missing", "starting", "ready"].includes(tr.state);
+  $("#btn-stop-tr").disabled = online;
+  $("#btn-stop-rs").disabled = rs.mode === "api";
   const dot = $("#engine-dot");
   dot.className = "dot " + (tr.state || "idle");
 
@@ -766,8 +878,8 @@ function renderRuntime() {
     missing: "未检测到模型",
     unconfigured: "请配置在线 API",
   };
-  $("#engine-label").textContent = labelMap[tr.state] || "引擎待命";
-  $("#engine-sub").textContent = tr.mode === "api" ? tr.label : (tr.backend ? `${tr.backend} 加速` : "点击预热或设置");
+  $("#engine-label").textContent = missingRuntime && !online ? "需要配置翻译引擎" : labelMap[tr.state] || "引擎待命";
+  $("#engine-sub").textContent = online ? tr.label : missingRuntime ? "选择在线 API" : (tr.backend || "点击设置");
 
   $("#card-tr-name").textContent = tr.label || "未检测到翻译模型";
   const trState = tr.state || "idle";
@@ -824,14 +936,16 @@ function scheduleLiveSync({ immediate = false } = {}) {
     const pid = state.project.id;
     try {
       const [data, recent] = await Promise.all([
-        api(`/api/projects/${pid}?activate=false`),
-        api(`/api/projects/${pid}/entries?limit=12`),
+        immediate ? api(`/api/projects/${pid}?activate=false`) : null,
+        api(`/api/projects/${pid}/entries?limit=32&source=${$("#feed-only-live").checked ? "live" : "all"}`),
       ]);
       if (!state.project || state.project.id !== pid) return;
       if (sseConnected) updateSsePill(true);
-      state.project = data.project;
-      state.stats = data.stats;
-      state.context = data.context;
+      if (data) {
+        state.project = data.project;
+        state.context = data.context;
+      }
+      state.stats = recent.stats;
       state.liveFeed = recent.entries || [];
       renderWorkbench();
       const editingNow =
@@ -1067,6 +1181,7 @@ async function loadEntries({ skipWorkbench = false } = {}) {
     limit: String(state.editor.limit),
   });
   try {
+    if (pinnedEntry) q.set("entry_id", pinnedEntry);
     const data = await api(`/api/projects/${pid}/entries?${q}`);
     if (reqSeq !== _entriesReqSeq || !state.project || state.project.id !== pid) return;
     if (skipWorkbench && document.querySelector(".entry-textarea:is(.dirty,:focus)")) return;
@@ -1075,6 +1190,7 @@ async function loadEntries({ skipWorkbench = false } = {}) {
     state.stats = data.stats;
     if (!skipWorkbench) renderWorkbench();
     renderEditorList();
+    if (pinnedEntry && !skipWorkbench) $("#editor-list .entry-textarea")?.focus();
   } catch (err) {
     if (reqSeq !== _entriesReqSeq) return;
     toast(err.message, "err");
@@ -1200,15 +1316,30 @@ function renderEditorList() {
       ta.style.height = Math.max(36, ta.scrollHeight) + "px";
     };
 
-    row.addEventListener("click", (ev) => {
-      if (saveInFlight && ev.target.closest(".row-btn:not(.btn-save-row)")) {
-        ev.stopImmediatePropagation();
-        toast("正在保存，请稍后再操作");
+    // Keep the focused textarea in place until pointerup. A blur used to change
+    // the button widths between mousedown and click and lose the intended target.
+    row.addEventListener("mousedown", ev => {
+      if (ev.target.closest(".row-btn") && document.activeElement === ta) ev.preventDefault();
+    });
+    let afterSave = null;
+    row.addEventListener("click", ev => {
+      // Only flush dirty drafts before additive/retranslate actions — NEVER before 还原 / 不翻 / 排除
+      // (auto-saving before 还原 overwrites prev_translation and destroys the real previous translation!).
+      const action = ev.target.closest(".btn-term-row, .btn-retrans-row");
+      if (!action || (!saveInFlight && !ta.classList.contains("dirty"))) return;
+      ev.stopImmediatePropagation();
+      if (!afterSave) {
+        afterSave = action;
+        action.setAttribute("aria-busy", "true");
+        toast("保存后执行“" + action.textContent.trim() + "”");
+        if (!saveInFlight) saveEntry();
       }
     }, true);
+
     let saveFlashTimer = null;
     let saveInFlight = false;
     let saveQueued = false;
+    let suppressBlurSave = false;
     const saveEntry = async ({ force = false } = {}) => {
       if (!saveBtn) return;
       if (saveInFlight) {
@@ -1268,6 +1399,12 @@ function renderEditorList() {
           saveQueued = false;
           if (ta.value !== ta.dataset.origVal) await saveEntry();
         }
+        if (afterSave && !saveInFlight) {
+          const action = afterSave;
+          afterSave = null;
+          action.removeAttribute("aria-busy");
+          if (row.isConnected && !ta.classList.contains("dirty") && rowProject === state.project?.id) action.click();
+        }
       }
     };
 
@@ -1285,13 +1422,23 @@ function renderEditorList() {
     });
 
     ta.addEventListener("keydown", (ev) => {
-      if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+      if (ev.isComposing) return;
+      if (ev.altKey && ["ArrowUp","ArrowDown"].includes(ev.key)) {
+        ev.preventDefault();
+        const rows = allTextareas.filter(t => !t.disabled);
+        const next = rows[rows.indexOf(ta) + (ev.key === "ArrowDown" ? 1 : -1)];
+        if (next) next.focus();
+        else toast("已到本页边界");
+        return;
+      }
+      if ((ev.ctrlKey || ev.metaKey) && ["enter","s"].includes(ev.key.toLowerCase())) {
         ev.preventDefault();
         saveEntry({ force: true });
       }
     });
     ta.addEventListener("blur", () => {
-      if (ta.value !== ta.dataset.origVal) saveEntry({ force: false });
+      if (suppressBlurSave || !ta.isConnected || !row.isConnected) return;
+      if (!saveInFlight && ta.value !== ta.dataset.origVal) saveEntry({ force: false });
     });
 
     if (saveBtn) {
@@ -1333,14 +1480,19 @@ function renderEditorList() {
 
     if (undoBtn) {
       undoBtn.addEventListener("click", async () => {
+        suppressBlurSave = true;
         try {
           const res = await api(`/api/projects/${rowProject}/entries/${id}/restore`, { method: "POST" });
           if (state.project?.id !== rowProject) return;
+          ta.value = res.entry?.translation ?? ta.dataset.origVal;
+          ta.dataset.origVal = ta.value;
+          ta.classList.remove("dirty");
           state.stats = res.stats;
           sfx.save();
           loadEntries();
           toast("已还原上一版译文并同步");
         } catch (err) {
+          suppressBlurSave = false;
           toast(err.message, "err");
         }
       });
@@ -1384,14 +1536,18 @@ function renderEditorList() {
 
     if (skipBtn) {
       skipBtn.addEventListener("click", async () => {
+        suppressBlurSave = true;
         try {
           const res = await api(`/api/projects/${rowProject}/entries/${id}/skip`, { method: "POST" });
           if (state.project?.id !== rowProject) return;
+          ta.dataset.origVal = ta.value;
+          ta.classList.remove("dirty");
           state.stats = res.stats;
           sfx.tap();
           loadEntries();
           toast("已设为不翻译，游戏中将保留原文");
         } catch (err) {
+          suppressBlurSave = false;
           toast(err.message, "err");
         }
       });
@@ -1441,6 +1597,7 @@ function renderEditorList() {
           ? [...state.exclusions.output_patterns]
           : [];
         if (!curSrc.includes(line)) curSrc.push(line);
+        suppressBlurSave = true;
         try {
           const res = await api(`/api/projects/${rowProject}/exclusions`, {
             method: "PUT",
@@ -1806,9 +1963,103 @@ function renderFontPicker() {
 let apiDraftVersion = 0;
 let savedDraftVersion = 0;
 
+let modelFiles = [];
+function renderModels() {
+  const supported = Object.hasOwn(state.settings?.translate_role || {}, "local_model");
+  $("#restart-notice").hidden = supported;
+  $("#model-library").hidden = !supported;
+  $("#btn-repair-dialogue").hidden = !supported;
+  if (!supported) return;
+  for (const [id, role] of [["#local-tr","translate_role"],["#local-rs","reason_role"]]) {
+    const selected = state.settings[role].local_model || "";
+    const select = $(id);
+    select.replaceChildren(new Option("自动选择", ""));
+    for (const m of modelFiles) select.add(new Option(m.name, m.name));
+    if (selected && !modelFiles.some(m => m.name === selected)) select.add(new Option(selected + "（未找到）", selected));
+    select.value = selected;
+  }
+  $("#model-list").innerHTML = modelFiles.map(m =>
+    `<div class="model-line"><span>${escapeHtml(m.name)}</span><span>${(m.bytes / 1048576).toFixed(0)} MB</span>
+      <button class="btn btn-ghost btn-sm" data-remove-model="${escapeHtml(m.name)}">移除</button></div>`
+  ).join("") || '<p class="muted-hint">目录中没有 GGUF 文件。</p>';
+}
+
+async function updateModels(operation) {
+  const status = $("#model-feedback");
+  try {
+    const data = await operation();
+    modelFiles = data.models;
+    state.runtime = data.runtime;
+    renderModels();
+    renderRuntime();
+    return true;
+  } catch (err) {
+    status.textContent = err.message;
+    toast(err.message, "err");
+    return false;
+  }
+}
+
+function bindModelLibrary() {
+  const url = "/api/local-models";
+  const status = $("#model-feedback");
+  const input = $("#model-files");
+  $("#btn-refresh-models").onclick = async () => {
+    if (await updateModels(() => api(url))) status.textContent = "已刷新，共 " + modelFiles.length + " 个本地模型";
+  };
+  $("#btn-add-model").onclick = () => input.click();
+  input.onchange = async () => {
+    const files = [...input.files];
+    input.value = "";
+    if (!files.length) return;
+    $("#btn-add-model").disabled = true;
+    let done = 0;
+    let failed = 0;
+    try {
+      for (const file of files) {
+        status.textContent = "正在复制 " + file.name + "…";
+        const ok = await updateModels(() => api(url + "?name=" + encodeURIComponent(file.name), {
+          method: "POST", headers: {"Content-Type":"application/octet-stream"}, body: file,
+        }));
+        if (ok) done++;
+        else failed++;
+      }
+      if (failed === 0 && done > 0) {
+        status.textContent = "已添加 " + done + " 个模型，请在上方选择用途。";
+      } else if (done > 0) {
+        status.textContent = "已添加 " + done + " 个模型，" + failed + " 个复制失败。";
+      } else {
+        status.textContent = "模型添加失败，请确认文件为有效 .gguf 且未超过上限。";
+      }
+    } finally { $("#btn-add-model").disabled = false; }
+  };
+  $("#model-list").onclick = async e => {
+    const name = e.target.closest("[data-remove-model]")?.dataset.removeModel;
+    if (!name || !confirm("将 " + name + " 移到 models/.removed/ ？可从该目录重新添加。")) return;
+    if (await updateModels(() => api(url + "?name=" + encodeURIComponent(name), {method:"DELETE"}))) {
+      status.textContent = name + " 已移到 models/.removed/";
+    }
+  };
+  for (const [id, role] of [["#local-tr","translate_role"],["#local-rs","reason_role"]]) {
+    const select = $(id);
+    select.onchange = async () => {
+      select.disabled = true;
+      try {
+        const res = await api("/api/settings", {method:"PUT", body:{[role]:{local_model:select.value}}});
+        state.settings = res.settings;
+        state.runtime = res.runtime;
+        renderRuntime();
+        status.textContent = "已保存。下次启动时加载所选模型。";
+      } catch (err) { toast(err.message, "err"); }
+      finally { select.disabled = false; renderModels(); }
+    };
+  }
+}
+
 function renderSettings() {
   const s = state.settings;
   if (!s) return;
+  renderModels();
   const mode = s.translate_role?.mode || "local";
   $$("#seg-mode button").forEach((b) => b.classList.toggle("active", b.dataset.val === mode));
   $("#settings-local-panel").hidden = mode !== "local";
@@ -2129,30 +2380,67 @@ async function downloadFile(url, fallbackName, btn = null) {
   }
 }
 
-async function openGameDir(dirPath) {
-  if (!dirPath?.trim()) return toast("请填写游戏目录", "err");
+let openingGame = false;
+function openFeedback(message, busy = false, error = false) {
+  openingGame = busy;
+  for (const element of [$("#empty-open-status"), $("#modal-open-status")]) {
+    element.textContent = message;
+    element.classList.toggle("failed", error);
+  }
+  for (const btn of [$("#btn-empty-pick"), $("#btn-modal-native-pick"), $("#btn-empty-open-path"),
+                     $("#btn-modal-open-confirm"), $("#btn-open-game")]) {
+    btn.disabled = busy;
+  }
+  if (error) toast(message, "err");
+}
+
+async function openGameDir(dirPath, browse = false) {
+  if (openingGame) return;
+  const modal = $("#modal-open-path");
+  const inModal = !modal.hidden;
+  const input = inModal ? $("#modal-path-input") : $("#input-empty-path");
+  if (quickDirty()) {
+    if (inModal) closeModal("modal-open-path");
+    switchTab("workbench");
+    $("#quick-translation").focus();
+    return toast("请先保存正在校对的译文，再打开游戏。", "err");
+  }
   try {
-    const res = await api("/api/projects/open", { method: "POST", body: { game_dir: dirPath.trim() } });
+    if (browse) {
+      openFeedback("等待系统选择文件夹… 如果窗口被遮挡，请按 Alt+Tab 切换。", true);
+      const res = await api("/api/projects/pick-folder", { method: "POST", body: {game_dir: input.value.trim()} });
+      if (inModal && modal.hidden) return openFeedback("");
+      if (!res.path) {
+        input.focus();
+        return openFeedback("已取消选择。可以重新浏览或直接粘贴路径。");
+      }
+      dirPath = res.path;
+      input.value = dirPath;
+    }
+    const path = dirPath?.trim();
+    if (!path) {
+      input.focus();
+      return openFeedback("请填写游戏目录或选择文件夹。", false, true);
+    }
+    openFeedback("正在读取游戏目录和词条…", true);
+    const res = await api("/api/projects/open", { method: "POST", body: { game_dir: path } });
     const projRes = await api("/api/projects");
     state.projects = projRes.projects || [];
-    await selectProject(res.project.id);
+    if (!await selectProject(res.project.id)) return openFeedback("未能切换游戏，请重新打开。", false, true);
     switchTab("workbench");
+    openFeedback("");
     closeModal("modal-open-path");
     const imp = res.imported?.added || 0;
     sfx.save();
-    toast(imp ? `已打开「${res.project.name}」，安全读取词条 ${imp} 条` : `已打开「${res.project.name}」`);
+    toast(imp ? `已打开「${res.project.name}」，读取词条 ${imp} 条` : `已打开「${res.project.name}」`);
   } catch (err) {
-    toast(err.message, "err");
+    openFeedback(err.message || "打开失败，请检查选择的路径。", false, true);
+    input.focus();
   }
 }
 
-async function nativePickAndOpen() {
-  try {
-    const res = await api("/api/projects/pick-folder", { method: "POST" });
-    if (res.path) await openGameDir(res.path);
-  } catch (err) {
-    toast(err.message, "err");
-  }
+function nativePickAndOpen() {
+  return openGameDir("", true);
 }
 
 function openCmdPalette() {
@@ -2280,10 +2568,19 @@ function sharedReviewKey() {
 }
 
 function bindEvents() {
+  bindWorkbench();
+  bindModelLibrary();
+  const unpin = () => {
+    pinnedEntry = null;
+    $("#editor-search").placeholder = "搜索原文或译文… (按 / 聚焦)";
+  };
+  $("#editor-search").addEventListener("input", unpin);
+  $$("#editor-sources,#editor-filters,#editor-extra-filters,[data-kpi-status]").forEach(el => el.addEventListener("click", unpin, true));
   $("#settings-api-panel").addEventListener("input", () => ++apiDraftVersion);
   $$(".nav-item").forEach((btn) =>
     btn.addEventListener("click", () => {
       if (state.tab !== btn.dataset.tab) sfx.tap();
+      if (btn.dataset.tab === "editor" && pinnedEntry) return openEditor();
       switchTab(btn.dataset.tab);
     })
   );
@@ -2291,6 +2588,7 @@ function bindEvents() {
   $("#wb-direct-pill").addEventListener("click", () => {
     sfx.tap();
     switchTab("settings");
+    activateAnchor(settingsAnchors[0]);
   });
 
   $("#project-select").addEventListener("change", (e) => {
@@ -2345,16 +2643,17 @@ function bindEvents() {
 
   $("#btn-open-game").addEventListener("click", () => {
     sfx.tap();
+    if (!openingGame) openFeedback("");
     openModal("modal-open-path");
   });
   $("#btn-empty-pick").addEventListener("click", nativePickAndOpen);
   $("#btn-modal-native-pick").addEventListener("click", nativePickAndOpen);
   $("#btn-empty-open-path").addEventListener("click", () => openGameDir($("#input-empty-path").value));
   $("#input-empty-path").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") openGameDir(e.target.value);
+    if (!e.isComposing && e.key === "Enter") openGameDir(e.target.value);
   });
   $("#modal-path-input").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") openGameDir(e.target.value);
+    if (!e.isComposing && e.key === "Enter") openGameDir(e.target.value);
   });
   $("#btn-modal-open-confirm").addEventListener("click", () => openGameDir($("#modal-path-input").value));
 
@@ -2368,7 +2667,7 @@ function bindEvents() {
       state.settings = res.settings;
       if (fromSettings) flashInlineSaved("sound_effects");
     } catch (err) {
-      state.settings.sound_effects = !next;
+      if (state.settings) state.settings.sound_effects = !next;
       applySoundUI(!next);
       toast(err.message, "err");
     }
@@ -2504,6 +2803,7 @@ function bindEvents() {
   $("#engine-status-btn").addEventListener("click", () => {
     sfx.tap();
     switchTab("settings");
+    activateAnchor(settingsAnchors[0]);
   });
 
   $("#btn-cancel-task").addEventListener("click", async () => {
@@ -2657,6 +2957,7 @@ function bindEvents() {
         state.stats = null;
         state.context = null;
         state.liveFeed = [];
+        showQuick(null);
         state.exclusions = { source_patterns: [], output_patterns: [] };
         state.glossaryImpact = null;
         renderExclusionBadge();
@@ -2838,6 +3139,7 @@ function bindEvents() {
       closeModal("modal-replace");
       state.stats = res.stats;
       renderWorkbench();
+      scheduleLiveSync({ immediate: true });
       if (state.tab === "editor") loadEntries();
       if (res.replaced > 0) sfx.save();
       toast(res.replaced > 0 ? `已批量替换 ${res.replaced} 条译文并同步` : "未匹配到包含该词组的译文");
@@ -2849,6 +3151,7 @@ function bindEvents() {
   $("#btn-scan-texts").addEventListener("click", async () => {
     if (!state.project) return;
     const btn = $("#btn-scan-texts");
+    const prevLabel = btn.textContent;
     btn.disabled = true;
     btn.textContent = "扫描中…";
     try {
@@ -2867,7 +3170,7 @@ function bindEvents() {
       toast(err.message, "err");
     } finally {
       btn.disabled = false;
-      btn.textContent = "扫描静态文本";
+      btn.textContent = prevLabel;
     }
   });
 
@@ -2958,7 +3261,7 @@ function bindEvents() {
 
   $("#btn-goto-editor").addEventListener("click", () => {
     sfx.tap();
-    switchTab("editor");
+    openEditor();
   });
   $("#btn-quick-add").addEventListener("click", () => openModal("modal-import"));
   $("#btn-editor-add").addEventListener("click", () => openModal("modal-import"));
@@ -2976,6 +3279,7 @@ function bindEvents() {
       closeModal("modal-import");
       state.stats = res.stats;
       renderWorkbench();
+      scheduleLiveSync({ immediate: true });
       if (state.tab === "editor") loadEntries();
       sfx.save();
       toast(`已添加 ${res.imported.added} 条词条`);
@@ -2985,30 +3289,36 @@ function bindEvents() {
   });
 
   // Edit context modal (now includes `terms`!)
+  const updateDescriptionCount = () => {
+    $("#ctx-count").textContent = $("#ctx-summary").value.length.toLocaleString() + " 字符";
+  };
+  $("#ctx-summary").oninput = updateDescriptionCount;
   $("#btn-edit-context").addEventListener("click", () => {
     const c = state.context || {};
     $("#ctx-genre").value = c.genre || "";
     $("#ctx-setting").value = c.setting || "";
     $("#ctx-style").value = c.style || "";
     $("#ctx-summary").value = c.summary || "";
-    $("#ctx-characters").value = (c.characters || []).join("，");
-    $("#ctx-terms").value = (c.terms || []).join("，");
-    $("#ctx-notes").value = (c.notes || []).join("，");
+    $("#ctx-characters").value = (c.characters || []).join("\n");
+    $("#ctx-terms").value = (c.terms || []).join("\n");
+    $("#ctx-notes").value = (c.notes || []).join("\n");
+    updateDescriptionCount();
     openModal("modal-context");
   });
 
   $("#btn-save-context").addEventListener("click", async () => {
     if (!state.project) return;
-    const splitList = (v) => v.split(/[,，、]/).map((s) => s.trim()).filter(Boolean);
+    // Match "每行一条" spec strictly so character/term titles containing commas are never split
+    const splitLines = (v) => v.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     const body = {
       game_name: state.project.name,
       genre: $("#ctx-genre").value.trim(),
       setting: $("#ctx-setting").value.trim(),
       style: $("#ctx-style").value.trim(),
       summary: $("#ctx-summary").value.trim(),
-      characters: splitList($("#ctx-characters").value),
-      terms: splitList($("#ctx-terms").value),
-      notes: splitList($("#ctx-notes").value),
+      characters: splitLines($("#ctx-characters").value),
+      terms: splitLines($("#ctx-terms").value),
+      notes: splitLines($("#ctx-notes").value),
     };
     try {
       const res = await api(`/api/projects/${state.project.id}/context`, { method: "PUT", body });
@@ -3289,6 +3599,7 @@ function bindEvents() {
   const bindFetchModels = (btnSel, role, urlSel, keySel, listSel, inputSel) => {
     $(btnSel).addEventListener("click", async () => {
       const btn = $(btnSel);
+      const prevLabel = btn.textContent;
       btn.disabled = true;
       btn.textContent = "拉取中…";
       try {
@@ -3306,12 +3617,13 @@ function bindEvents() {
         toast(models.length ? `已拉取 ${models.length} 个可用模型，点击模型输入框即可挑选` : "接口未返回可用模型列表");
         if (models.length && !$(inputSel).value.trim()) {
           $(inputSel).value = models[0];
+          apiDraftVersion++;
         }
       } catch (err) {
         toast(err.message, "err");
       } finally {
         btn.disabled = false;
-        btn.textContent = "拉取模型列表";
+        btn.textContent = prevLabel;
       }
     });
   };
@@ -3413,20 +3725,20 @@ function bindEvents() {
       a.classList.toggle("active", on);
       a.setAttribute("aria-selected", String(on));
     });
-    if (scroll) {
-      const target = $(`#${anchorBtn.dataset.anchor}`);
-      if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
+    $$(".settings-section").forEach(section => { section.hidden = section.id !== anchorBtn.dataset.anchor; });
+    if (scroll) $(".content").scrollTop = 0;
   };
+  activateAnchor(settingsAnchors[0], {scroll:false});
   settingsAnchors.forEach((btn, idx) => {
     btn.addEventListener("click", () => {
       sfx.tap();
       activateAnchor(btn, { scroll: true });
     });
     btn.addEventListener("keydown", (ev) => {
-      if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+      if (ev.key === "ArrowDown" || ev.key === "ArrowUp" || ev.key === "ArrowRight" || ev.key === "ArrowLeft") {
         ev.preventDefault();
-        const nextIdx = (idx + (ev.key === "ArrowDown" ? 1 : -1) + settingsAnchors.length) % settingsAnchors.length;
+        const delta = (ev.key === "ArrowDown" || ev.key === "ArrowRight") ? 1 : -1;
+        const nextIdx = (idx + delta + settingsAnchors.length) % settingsAnchors.length;
         settingsAnchors[nextIdx].focus();
         activateAnchor(settingsAnchors[nextIdx], { scroll: true });
       }
@@ -3489,7 +3801,10 @@ function bindEvents() {
 
   $("#btn-save-settings").addEventListener("click", saveSettingsFromUI);
 
-  $("#btn-warm-tr").addEventListener("click", async () => {
+  $("#btn-warm-tr").addEventListener("click", async event => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    button.textContent = "启动中…";
     toast("正在启动本地翻译引擎…");
     try {
       const res = await api("/api/runtime/start", { method: "POST", body: { role: "translate" } });
@@ -3499,6 +3814,9 @@ function bindEvents() {
       toast("翻译引擎已就绪");
     } catch (err) {
       toast(err.message, "err");
+    } finally {
+      button.textContent = "启动";
+      renderRuntime();
     }
   });
 
@@ -3644,7 +3962,27 @@ function bindEvents() {
   });
 
   document.addEventListener("keydown", (e) => {
+    if (e.isComposing || e.defaultPrevented) return;
     const dialog = document.querySelector(".modal-backdrop:not([hidden])");
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "o") {
+      e.preventDefault();
+      if (!dialog && !openingGame) $("#btn-open-game").click();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      if (dialog) {
+        const submit = dialog.querySelector(".modal-foot .btn-primary");
+        if (submit && dialog.id === "modal-context") submit.click();
+      } else if (state.tab === "settings") saveSettingsFromUI();
+      else if (state.tab === "workbench" && quick) $("#btn-quick-save").click();
+      else if (state.tab === "editor") {
+        const dirty = $(".entry-textarea.dirty");
+        if (dirty) dirty.closest(".entry-row").querySelector(".btn-save-row").click();
+        else toast("没有未保存的译文");
+      } else document.activeElement?.blur();
+      return;
+    }
     if (dialog && e.key === "Tab") {
       const items = [...dialog.querySelectorAll("input,textarea,select,button,a[href],[tabindex='0']")]
         .filter(el => !el.disabled && el.getClientRects().length);

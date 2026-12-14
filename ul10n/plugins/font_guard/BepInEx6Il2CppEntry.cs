@@ -58,13 +58,14 @@ namespace UL10nForge.FontGuard
             _tickStep = 0;
             _nextTickUtc = DateTime.UtcNow.AddSeconds(StartupDelaysSec[0]);
 
-            // Prefer Application.onBeforeRender first: runs outside CanvasUpdateRegistry.PerformUpdate()
-            // (prevents graphic-rebuild errors when mutating TMP/UGUI) AND fires on UI Toolkit / 3D / IMGUI games!
-            if (TryAttachZeroArgEvent("UnityEngine.Application", "add_onBeforeRender", "remove_onBeforeRender"))
+            // Try Canvas.willRenderCanvases FIRST (safe UI pre-layout hook, matching v1.0.6 stability).
+            // Running AssetBundle/Texture/Font creation inside Application.onBeforeRender can cause
+            // black screens or SRP/URP/HDRP render-pass errors on IL2CPP games; keep it as fallback only.
+            if (TryAttachZeroArgEvent("UnityEngine.Canvas", "add_willRenderCanvases", "remove_willRenderCanvases"))
             {
                 return true;
             }
-            if (TryAttachZeroArgEvent("UnityEngine.Canvas", "add_willRenderCanvases", "remove_willRenderCanvases"))
+            if (TryAttachZeroArgEvent("UnityEngine.Application", "add_onBeforeRender", "remove_onBeforeRender"))
             {
                 return true;
             }

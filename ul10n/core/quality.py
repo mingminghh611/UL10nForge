@@ -222,12 +222,22 @@ def is_noisy_context_line(text: str) -> bool:
     return bool(_NOISY_CONTEXT_LINE_RE.match(s))
 
 
+def has_extra_paragraph(original: str, translation: str) -> bool:
+    """Old dialogue prompts could return the previous lines, a blank line, then the answer."""
+    if "\n" not in translation:
+        return False
+    return bool(re.search(r"\n[ \t\r]*\n", translation.strip())) and not re.search(
+        r"\n[ \t\r]*\n", original.strip()
+    )
+
+
 def is_translatable(text: str) -> bool:
     """Return False for empty strings, pure numbers/punctuation, version tags, or already-Chinese text."""
     s = (text or "").strip()
     if not s:
         return False
-    if _ONLY_SYMBOL_NUM_RE.match(s) or _VERSION_STRING_RE.match(s):
+    visible = _PLACEHOLDER_RE.sub("", _RICHTEXT_TAG_RE.sub("", s)).strip()
+    if not visible or _ONLY_SYMBOL_NUM_RE.match(visible) or _VERSION_STRING_RE.match(s):
         return False
     # Japanese (Hiragana/Katakana) and Korean (Hangul) are always translatable even with Kanji
     if _JP_KR_RE.search(s):
@@ -305,6 +315,8 @@ def check_translation_quality(
         return QualityCheckResult(False, ("译文为空",))
 
     # 1. Placeholder preservation (exact multiset parity prevents Unity string.Format FormatException!)
+    if has_extra_paragraph(src, tr):
+        reasons.append("译文多出段落，可能混入前文")
     src_ph = extract_placeholders(src)
     tr_ph = extract_placeholders(tr)
     if src_ph or tr_ph:

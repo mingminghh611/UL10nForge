@@ -177,7 +177,11 @@ class InGameOverlayHUD:
     def _on_bus_event(self, payload: dict[str, Any]) -> None:
         if payload.get("type") == "live_entry":
             data = payload.get("data") or {}
-            if data.get("project_id") != self.services.active_project_id:
+            target_pid = self.services.active_project_id
+            if not target_pid:
+                projs = self.services.global_store.list_projects()
+                target_pid = projs[0].id if projs else None
+            if data.get("project_id") != target_pid:
                 return
             ent = data.get("entry") or {}
             eid = ent.get("id")
@@ -679,7 +683,22 @@ class InGameOverlayHUD:
             cursor="hand2",
             font=("Microsoft YaHei UI", 8),
         )
-        btn_skip.pack(side="left")
+        btn_skip.pack(side="left", padx=(0, 6))
+
+        btn_discard = tk.Button(
+            foot,
+            text="放弃草稿",
+            bg=elevated,
+            fg=muted,
+            activebackground=border,
+            activeforeground=fg,
+            relief="flat",
+            padx=8,
+            pady=4,
+            cursor="hand2",
+            font=("Microsoft YaHei UI", 8),
+        )
+        btn_discard.pack(side="left")
 
         btn_save = tk.Button(
             foot,
@@ -787,11 +806,14 @@ class InGameOverlayHUD:
             proj = _active_project()
             if ui_state.get("project_id") != (proj.id if proj else None):
                 if _is_user_typing_dirty():
-                    _set_status("项目已切换，请先保存当前项目的草稿", warn)
+                    _set_status("项目已切换，请先保存或点击「放弃草稿」", warn)
                     return
                 ui_state.update(selected_id=None, latest_top_id=None, loaded_tr="", loaded_orig="")
                 txt_tr.delete("1.0", "end")
                 txt_orig.delete("1.0", "end")
+                lbl_entry_meta.configure(text="")
+                lbl_tr_meta_compact.configure(text="")
+                btn_undo.configure(state="disabled", fg=muted)
                 with self._recent_lock:
                     self._recent_live_ids.clear()
             if not proj:
@@ -1056,6 +1078,18 @@ class InGameOverlayHUD:
             except Exception as exc:
                 _set_status(f"添加排除失败：{exc}", danger)
 
+        def _discard_draft() -> None:
+            ui_state["selected_id"] = None
+            ui_state["loaded_tr"] = ""
+            ui_state["loaded_orig"] = ""
+            txt_tr.delete("1.0", "end")
+            txt_orig.delete("1.0", "end")
+            lbl_entry_meta.configure(text="")
+            lbl_tr_meta_compact.configure(text="")
+            btn_undo.configure(state="disabled", fg=muted)
+            _set_status("已放弃未保存草稿", muted)
+            _refresh_list(keep_selection=False)
+
         def _hide_win() -> None:
             self._visible = False
             root.withdraw()
@@ -1088,6 +1122,7 @@ class InGameOverlayHUD:
         btn_retrans.configure(command=_retranslate_current)
         btn_undo.configure(command=_undo_current)
         btn_skip.configure(command=_skip_current)
+        btn_discard.configure(command=_discard_draft)
         btn_add_term.configure(command=_add_quick_term)
         ent_term_dst.bind("<Return>", _add_quick_term)
         tree.bind("<<TreeviewSelect>>", _on_select)

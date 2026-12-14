@@ -196,7 +196,7 @@ def test_galgame_english_ui_buttons_never_lock_from_language_to_en(tmp_path: Pat
         assert "Endpoint=UL10nForgeTranslate" in cfg
         assert "FallbackEndpoint=CustomTranslate" in cfg
         assert "DelaySeconds=0.1" in cfg
-        assert "MaxBatchSize=12" in cfg
+        assert f"MaxBatchSize={min(4, svc.settings().local_concurrency)}" in cfg
         assert "MaxCharactersPerTranslation=1200" in cfg
         assert "TextGetterCompatibilityMode=True" in cfg
         assert "DisableTextMeshProScrollInEffects=False" in cfg

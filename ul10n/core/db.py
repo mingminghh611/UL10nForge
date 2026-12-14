@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -10,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ul10n.core.quality import has_extra_paragraph, check_translation_quality
 from ul10n.core.models import (
     AppSettings,
     Entry,
@@ -602,7 +604,42 @@ class ProjectStore:
             ).fetchone()
         return self._row_to_entry(row)
 
-    def bulk_import_pairs(self, pairs: list[tuple[str, str]], source: str = "xuat_import") -> dict[str, int]:
+    def repair_dialogue(self, *, apply: bool = False) -> dict[str, int]:
+        """Fold old CR-suffixed XUAT echoes and keep each original machine result for undo."""
+        with self._lock, self.conn:
+            rows = self.conn.execute(
+                "SELECT * FROM entries WHERE source IN ('xuat_live','xuat_import') ORDER BY id"
+            ).fetchall()
+            live = {" ".join(r["original"].split()): r for r in rows if r["source"] == "xuat_live"}
+            duplicates, corrections = [], []
+            for row in rows:
+                if row["status"] != STATUS_TRANSLATED or row["locked"]:
+                    continue
+                src, tr = row["original"], row["translation"]
+                if row["source"] == "xuat_import":
+                    peer = live.get(" ".join(src.split()))
+                    if (peer and src.endswith("\r") and not row["prev_translation"]
+                            and tr.rstrip("\r") in (peer["translation"], peer["prev_translation"])):
+                        duplicates.append((row["id"],))
+                        continue
+                if not has_extra_paragraph(src, tr) or "\n" in src.strip():
+                    continue
+                parts = [p.strip() for p in re.split(r"\n[ \t\r]*\n+", tr.replace("\r\n", "\n").strip()) if p.strip()]
+                if len(parts) >= 2 and check_translation_quality(src, parts[-1]).passed:
+                    corrections.append((parts[-1], _now(), row["id"]))
+            if apply:
+                self.conn.executemany("DELETE FROM entries WHERE id=?", duplicates)
+                self.conn.executemany(
+                    "UPDATE entries SET prev_translation=translation, translation=?, updated_at=?, "
+                    "quality_note='已整理旧版串译，可还原' WHERE id=?", corrections,
+                )
+                self._invalidate_stats()
+            return {"duplicates": len(duplicates), "corrections": len(corrections)}
+
+    def bulk_import_pairs(
+        self, pairs: list[tuple[str, str]], source: str = "xuat_import", *,
+        approvals: dict[str, tuple[str, bool]] | None = None,
+    ) -> dict[str, int]:
         """Batch import (original, translation) pairs without overwriting manual edits."""
         added = 0
         updated = 0
@@ -610,35 +647,48 @@ class ProjectStore:
         now = _now()
         with self._lock:
             with self.conn:
+                live_keys = set()
+                if source == "xuat_import" and any(o.endswith("\r") for o, _ in pairs):
+                    live_keys = {" ".join(row[0].split()) for row in self.conn.execute(
+                        "SELECT original FROM entries WHERE source='xuat_live'"
+                    )}
                 for original, translation in pairs:
+                    status, locked = (approvals or {}).get(original, (STATUS_TRANSLATED, False))
+                    approved = locked or status == STATUS_EDITED
+                    if source == "xuat_import" and not approved:
+                        if ((original.endswith("\r") and " ".join(original.split()) in live_keys)
+                                or has_extra_paragraph(original, translation)):
+                            skipped += 1
+                            continue
                     if not original:
                         continue
                     existing = self.conn.execute(
                         "SELECT id, translation, status, locked FROM entries WHERE original=?",
                         (original,),
                     ).fetchone()
-                    has_tr = bool(translation and translation != original)
+                    has_tr = bool(translation and (approved or translation != original))
                     if existing is None:
                         self.conn.execute(
                             """
-                            INSERT INTO entries(original, translation, status, source, updated_at)
-                            VALUES(?,?,?,?,?)
+                            INSERT INTO entries(original, translation, status, source, updated_at, locked)
+                            VALUES(?,?,?,?,?,?)
                             """,
                             (
                                 original,
                                 translation if has_tr else "",
-                                STATUS_TRANSLATED if has_tr else STATUS_PENDING,
+                                status if has_tr else STATUS_PENDING,
                                 source,
                                 now,
+                                int(locked),
                             ),
                         )
                         added += 1
-                    elif existing["locked"] or existing["status"] == STATUS_EDITED:
+                    elif existing["locked"] or existing["status"] in (STATUS_EDITED, STATUS_SKIPPED):
                         skipped += 1
-                    elif has_tr and not existing["translation"]:
+                    elif has_tr and (not existing["translation"] or approved):
                         self.conn.execute(
-                            "UPDATE entries SET translation=?, status=?, updated_at=? WHERE id=?",
-                            (translation, STATUS_TRANSLATED, now, existing["id"]),
+                            "UPDATE entries SET translation=?, status=?, updated_at=?, locked=? WHERE id=?",
+                            (translation, status, now, int(locked), existing["id"]),
                         )
                         updated += 1
                     else:

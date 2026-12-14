@@ -50,13 +50,21 @@ try:
             request("/api/settings", "PUT", json={"translate_role": {"mode": "local"}, "hardware_mode": "auto"})
             rt = request("/api/runtime/start", "POST", json={"role": "translate"})["runtime"]
             print(rt["roles"]["translate"], flush=True)
-            for text in ["The wind carries a distant whisper.", "港に戻りましょう。", "작은 배가 보입니다.", "Откройте ворота."]:
+            for text in [
+                "The wind carries a distant whisper.", "港に戻りましょう。", "작은 배가 보입니다.", "Откройте ворота.",
+                "Daylight, after all, seems safe. And yet…",
+                "When the streets are bustling, when life goes on around you. What terrors might lurk in plain sight?",
+                "This… is the question our story seeks to answer.",
+                "You will step into the shoes of Ethan.",
+                "A diligent worker, a caring cousin, and a devoted grandson.",
+                "You will follow him through the ordinary events of his life… and you would be wise to remember..",
+            ]:
                 start = time.perf_counter()
                 rsp = client.get(route, params={"text": text})
                 rsp.raise_for_status()
                 results[text] = [rsp.text, round((time.perf_counter()-start)*1000, 2)]
                 print(text, results[text], flush=True)
-                assert rsp.text and rsp.text != text
+                assert rsp.text and rsp.text != text and "\n\n" not in rsp.text
             Path("dist/local.json").write_text(json.dumps(results, ensure_ascii=False), encoding="utf-8")
         finally:
             request("/api/runtime/stop", "POST", json={"role": "all"})

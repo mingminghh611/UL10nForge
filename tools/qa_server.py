@@ -1,5 +1,6 @@
 """Disposable loopback FastAPI test instance with a controllable model origin."""
 import json
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import socket
@@ -52,7 +53,7 @@ class Model(BaseHTTPRequestHandler):
 
 
 def serve(temp):
-    game = temp / "Harbor"
+    game = (temp / "验收 空格" if "--native" in sys.argv else temp) / "Harbor"
     (game / "Harbor_Data/Managed").mkdir(parents=True)
     (game / "Harbor_Data/globalgamemanagers").write_bytes(b"\x00" * 20 + b"2022.3.12f1\x00")
     (game / "UnityPlayer.dll").touch()
@@ -62,12 +63,18 @@ def serve(temp):
     subprocess.run([r"C:\Windows\Microsoft.NET\Framework64\v3.5\csc.exe", "/nologo", "/platform:x64",
                     "/target:winexe", f"/out:{game / 'Harbor.exe'}", source], check=True)
     # Avoid an unattended native file picker blocking the test desktop.
-    api._pick_folder_native = lambda: str(game)
+    if "--native" not in sys.argv:
+        api._pick_folder_native = lambda initial="": str(game)
     mock = ThreadingHTTPServer(("127.0.0.1", 0), Model)
     threading.Thread(target=mock.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{mock.server_port}"
     app = api.create_app(data_dir=temp / "data")
     svc = app.state.services
+    # Keep additions/removals away from the player's installed model library.
+    svc.runtime.models_dir = temp / "models"
+    svc.runtime.models_dir.mkdir()
+    for model in (ROOT / "models").glob("*.gguf"):
+        (svc.runtime.models_dir / model.name).hardlink_to(model)
     cfg = svc.settings()
     cfg.translate_role.mode = cfg.reason_role.mode = "api"
     cfg.translate_role.model = cfg.reason_role.model = "qa-chat"
@@ -81,7 +88,7 @@ def serve(temp):
         async def stop():
             server.should_exit = True
             return {}
-        state = dict(url=f"http://127.0.0.1:{cfg.server_port}", game=str(game), origin=origin)
+        state = dict(server_pid=os.getpid(), url=f"http://127.0.0.1:{cfg.server_port}", game=str(game), origin=origin)
         (ROOT / "dist/qa.json").write_text(json.dumps(state))
         server.run(sockets=[sock])
     mock.shutdown()

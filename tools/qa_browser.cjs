@@ -115,6 +115,13 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
     await click("#btn-edit-context");
     await fill("#ctx-genre","冒险");
     await fill("#ctx-terms","Harbor=海港");
+    const longStory = "The keeper has been away for years.\n\n".repeat(450) + "Ethan returns.";
+    await fill("#ctx-summary", longStory);
+    await page.screenshot({path:"dist/context.png"});
+    await key("Control+s");
+    await el("#modal-context").waitFor({state:"hidden"});
+    await click("#btn-edit-context");
+    assert.equal(await el("#ctx-summary").inputValue(),longStory);
     await fill("#ctx-summary","旅人沿海岸前往灯塔。");
     await click("#btn-save-context");
     if(await el("#btn-sync-ctx-glossary").isVisible()) await click("#btn-sync-ctx-glossary");
@@ -130,6 +137,16 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
       assert.ok(await el('[data-status="'+status+'"].active').isVisible());
       await nav("workbench");
     }
+    await click("#btn-repair-dialogue");
+    await click("#feed-only-live"); await click("#feed-only-live",350);
+    await click(".feed-row");
+    await fill("#quick-translation","第一版校对"); await key("Control+s"); await delay(350);
+    assert.equal(await el("#quick-translation").inputValue(),"第一版校对");
+    await fill("#quick-translation","第二版校对");await click("#btn-quick-save",400);
+    await click("#btn-quick-editor");await el(".entry-textarea").waitFor();
+    assert.equal(await el(".entry-textarea").inputValue(),"第二版校对");
+    assert.equal(await page.locator(".entry-row").count(),1);
+    await nav("workbench");
     await click("#btn-goto-editor");
     for(const attr of ["source","status","extra"]){
       const sel = "button[data-"+attr+"]";
@@ -153,7 +170,11 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
     assert.equal(await el(ta).getAttribute("data-orig-val"),"第二版航线");
     await click(".btn-undo-row",300);
     await click(".btn-retrans-row",600);
+    await fill(ta,"灯塔小路");
+    const termSaved = page.waitForResponse(r => r.url().endsWith("/glossary") && r.request().method() === "POST");
     await click(".btn-term-row");
+    assert.ok((await termSaved).ok());
+    assert.equal(await el(ta).getAttribute("data-orig-val"),"灯塔小路");
     await click(".btn-skip-row",220);await click(".btn-unskip-row",220);
     await click(".row-check");await click("#btn-bulk-clear");
     for(const act of ["lock","unlock","skip","unskip","retranslate"]){
@@ -205,12 +226,18 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
     await click("[data-del-mem]");
     await nav("settings");
     for(const section of ["sec-preferences","sec-fonts","sec-processes","sec-engine"]) await click('[data-anchor="'+section+'"]');
+    const section = async name => {
+      await click('[data-anchor="sec-'+name+'"]');
+      assert.ok(await el("#sec-"+name).isVisible());
+    };
+    await section("preferences");
     for(const v of ["light","dark","system"]) await click('#seg-theme [data-val="'+v+'"]');
     for(const v of ["corner","curly","auto"]) await click('#seg-quote-style [data-val="'+v+'"]');
-    for(const id of ["disable-reasoning","auto-sync","sound-effects","overlay-show-original"]){
+    for(const id of ["auto-sync","sound-effects","overlay-show-original"]){
       for(let i=0;i<2;i++) await click("label.switch:has(#chk-"+id+")");
     }
     await click("#btn-preview-sfx");await select("#sel-overlay-hotkey","F8");
+    await section("engine");
     await select("#sel-cloud-concurrency","3");
     for(const role of ["tr","rs"]){
       await click('[data-toggle-secret="api-'+role+'-key"]');
@@ -218,22 +245,44 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
       await click("#btn-test-"+role+"-api",500);
     }
     await click("#btn-save-settings");
+    await section("fonts");
     await fill("#fp-custom-input","测试字体");await click("#btn-fp-use-game");
     for(const option of await page.locator(".font-option-card").all()) {await option.click();await delay(200);}
+    await section("engine");
     await click('label.switch:has(#chk-disable-reasoning)');
-    await nav("workbench");await click("#wb-direct-pill");
+    await nav("workbench");
+    await click("#btn-edit-context");assert.equal(await el("#ctx-summary").inputValue(),"旅人沿海岸前往灯塔。");await key("Escape");
+    await click("#wb-direct-pill");
     await click('label.switch:has(#chk-disable-reasoning)');
     await click('#seg-mode [data-val="local"]',350);
+    await click("#btn-refresh-models");
+    const modelChooser = page.waitForEvent("filechooser");
+    await click("#btn-add-model");
+    const header = Buffer.alloc(64);header.write("GGUF");header[4]=3;
+    await (await modelChooser).setFiles({name:"模型验收.gguf",mimeType:"application/octet-stream",buffer:header});
+    await el('[data-remove-model="模型验收.gguf"]').waitFor();
+    await select("#local-rs","模型验收.gguf");
+    await select("#local-tr","Hy-MT3-1.8B-Q8_0.gguf");
+    await nav("workbench");await nav("settings");
+    assert.equal(await el("#local-rs").inputValue(),"模型验收.gguf");
+    await select("#local-rs","");
+    await click('[data-remove-model="模型验收.gguf"]');
+    assert.equal(await page.locator('[data-remove-model="模型验收.gguf"]').count(),0);
+    await page.screenshot({path:"dist/models.png"});
     await click('#seg-hardware [data-val="cpu"]');
     await click('#seg-hardware [data-val="auto"]');
     const startModel = async id => {
       const response = page.waitForResponse(r=>r.url().endsWith("/api/runtime/start"),{timeout:90000});
       await click(id); assert.ok((await response).ok()); await delay(400);
     };
+    await section("processes");
     await startModel("#btn-warm-tr");
+    await section("engine");
     await select("#sel-local-concurrency","3");
     await startModel("#btn-reload-runtime");
+    await section("processes");
     await click("#btn-stop-tr");await click("#btn-stop-rs");
+    await section("engine");
     await click('#seg-mode [data-val="api"]',300);
     await click("#btn-reset-settings");
     await nav("workbench");

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>UL10nForge · Unity 汉化工作台</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28' fill='none'%3E%3Crect x='2' y='2' width='24' height='24' rx='5' fill='%2318191b' stroke='%234c8bf5' stroke-width='2'/%3E%3Cpath d='M9 9v6.5a5 5 0 0 0 10 0V9' stroke='%23e6e8ec' stroke-width='2.2' stroke-linecap='round'/%3E%3Ccircle cx='14' cy='10' r='2' fill='%234c8bf5'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=1.0.7" />
+  <link rel="stylesheet" href="/static/styles.css?v=1.0.7&amp;rev=r2" />
 </head>
 <body>
   <div class="app-shell">
@@ -122,6 +122,7 @@
       </nav>
 
       <main class="content">
+        <div class="info-banner" id="restart-notice" hidden>页面已更新。请退出旧版后台，重新启动 UL10nForge 后刷新页面，启用模型管理和串译整理。</div>
         <!-- Empty Onboarding View -->
         <section id="view-empty" class="empty-stage" hidden>
           <div class="empty-card">
@@ -131,9 +132,10 @@
               <button class="btn btn-primary btn-lg" id="btn-empty-pick">选择游戏文件夹</button>
             </div>
             <div class="empty-path-row">
-              <input id="input-empty-path" class="input" type="text" placeholder="或粘贴游戏目录路径，按回车打开…" />
+              <input id="input-empty-path" class="input" type="text" placeholder="粘贴游戏目录或 .exe 路径，按回车打开" />
               <button class="btn btn-subtle" id="btn-empty-open-path">打开</button>
             </div>
+            <div class="open-feedback" id="empty-open-status" role="status"></div>
             <div class="empty-steps">
               <div class="step-chip"><span>1</span> 只读扫描静态文本</div>
               <div class="step-chip" id="empty-step-2"><span>2</span> 语境术语翻译与审校</div>
@@ -149,7 +151,7 @@
             <div class="card hero-card">
               <div class="card-head">
                 <div class="game-head-main">
-                  <div class="eyebrow">当前游戏</div>
+
                   <h2 class="game-title" id="wb-game-name">—</h2>
                   <div class="game-meta-row">
                     <p class="game-sub" id="wb-game-meta">—</p>
@@ -203,16 +205,16 @@
                 </div>
               </div>
 
-              <!-- Primary Action Row -->
+              <div class="project-commands">
               <div class="action-primary-row">
-                <button class="btn btn-primary" id="btn-auto-localize" title="自动完成：安全扫描文本 → 识别游戏背景 → 批量翻译 → 审校 → 接入游戏">一键自动汉化</button>
+                <button class="btn btn-primary" id="btn-auto-localize" title="自动完成：安全扫描文本 → 识别游戏背景 → 批量翻译 → 审校 → 接入游戏">自动汉化</button>
                 <button class="btn btn-accent-soft" id="btn-launch-game" title="自动检查插件并同步最新词典后启动游戏">启动游戏</button>
-                <button class="btn btn-subtle" id="btn-open-export">导出与分享…</button>
+                <button class="btn btn-subtle" id="btn-open-export">导出</button>
               </div>
 
               <!-- Secondary Fine-Control Row -->
               <div class="action-secondary-row">
-                <button class="btn btn-subtle btn-sm" id="btn-scan-texts" title="只读扫描界面和本地化表">扫描静态文本</button>
+                <button class="btn btn-subtle btn-sm" id="btn-scan-texts" title="只读扫描界面和本地化表">扫描文本</button>
                 <button class="btn btn-subtle btn-sm" id="btn-start-translate">批量翻译</button>
                 <button class="btn btn-subtle btn-sm" id="btn-start-review" title="挑出长句、否定句和术语异常的译文进行复查修正">审校译文</button>
                 <div class="more-menu-wrap">
@@ -242,17 +244,16 @@
               </div>
             </div>
 
-            <!-- Game Context Card -->
+            </div>
             <div class="card context-card" id="wb-context-card">
               <div class="card-head">
                 <div>
-                  <div class="eyebrow">游戏背景</div>
-                  <h3 class="card-title">文风与专名</h3>
+                  <h3 class="card-title">游戏语境</h3>
                 </div>
                 <div class="card-head-actions">
                   <button class="btn btn-ghost btn-sm" id="btn-sync-ctx-glossary" title="将识别出的角色名与专名导入本游戏术语表" hidden>导入术语</button>
-                  <button class="btn btn-ghost btn-sm" id="btn-edit-context">编辑</button>
-                  <button class="btn btn-subtle btn-sm" id="btn-infer-context">自动识别</button>
+                  <button class="btn btn-ghost btn-sm" id="btn-edit-context">编辑简介与文风</button>
+                  <button class="btn btn-subtle btn-sm" id="btn-infer-context" title="从游戏文本补全未填写的字段">自动补全</button>
                 </div>
               </div>
               <div id="wb-context-body" class="context-body">
@@ -261,19 +262,30 @@
             </div>
           </div>
 
-          <!-- Live Translation Stream -->
+          <aside class="inspector" aria-label="快速校对">
+            <div class="inspector-head"><h3 class="card-title">快速校对</h3><span id="quick-state" role="status"></span></div>
+            <div id="quick-original">选择词条，在此修改译文。</div>
+            <textarea id="quick-translation" class="textarea" aria-label="快速修改译文" placeholder="输入译文" rows="5" disabled></textarea>
+            <div class="quick-actions">
+              <button id="btn-quick-editor" class="btn btn-ghost btn-sm" disabled>在编辑器打开</button>
+              <button id="btn-quick-save" class="btn btn-primary btn-sm" disabled>保存  Ctrl+S</button>
+            </div>
+          </aside>
           <div class="card live-card">
             <div class="card-head">
               <div>
 
-                <h3 class="card-title">最近更新</h3>
+                <div class="feed-switch"><h3 class="card-title">最近译文</h3>
+                  <label><input id="feed-only-live" type="checkbox"> 只看实时</label></div>
               </div>
               <div class="card-head-actions">
+                <button class="btn btn-ghost btn-sm" id="btn-repair-dialogue">整理串译…</button>
                 <button class="btn btn-ghost btn-sm" id="btn-toggle-overlay" title="游戏中也可直接按快捷键呼出或收起悬浮编辑窗">悬浮窗 (<span class="hud-hk-text">Alt+L</span>)</button>
                 <button class="btn btn-ghost btn-sm" id="btn-quick-add">+ 添加词条</button>
                 <button class="btn btn-subtle btn-sm" id="btn-goto-editor">全部词条 →</button>
               </div>
             </div>
+            <div class="feed-columns"><span>原文</span><span>译文</span><span>来源</span><span>状态</span></div>
             <div id="live-feed" class="live-feed">
               <div class="feed-empty">
                 接入游戏并启动后，画面中出现的文本会自动实时翻译并显示在这里；点击任意一条即可立即修改译文。
@@ -330,7 +342,7 @@
                 <input type="checkbox" id="chk-select-page" />
               </label>
               <span>原文</span>
-              <span>译文（直接输入修改，失焦或 Ctrl+Enter 自动保存并热同步到游戏）</span>
+              <span>译文 · Ctrl+S 保存，Alt+↓ 下一条</span>
               <span class="col-actions">操作</span>
             </div>
             <div id="editor-list" class="editor-list"></div>
@@ -411,7 +423,7 @@
               </form>
             </div>
             <p class="muted-hint" style="margin:0 0 10px;font-size:12px">
-              已启用词边界精准匹配与预编译索引（实时翻译零开销、绝不误伤普通单词子串）；本游戏术语优先级高于全局术语与跨游戏记忆。
+              同一原文优先使用本游戏的译名。
             </p>
             <div id="glossary-list" class="simple-list"></div>
           </div>
@@ -469,7 +481,7 @@
                 <div class="setting-row" data-setting-row="mode">
                   <div class="setting-copy">
                     <div class="setting-name">运行方式</div>
-                    <div class="setting-desc">本地离线不上传文本；在线 API 无需下载本地模型。</div>
+                    <div class="setting-desc">在线模式会把待译文本、相关语境和术语发给所选服务商。</div>
                   </div>
                   <div class="setting-ctrl">
                     <span class="inline-saved" aria-live="polite">已保存</span>
@@ -486,7 +498,7 @@
                     <div class="setting-desc">跳过背景识别与译文审校，直接翻译并接入游戏。</div>
                     <details class="inline-details">
                       <summary>展开技术说明</summary>
-                      <p>开启后不再启动 Qwen3.5 推理进程，工作台将隐藏背景档案与审校入口，适合低显存设备或快速直翻。</p>
+                      <p>仍可手动填写游戏简介、文风与角色译名。</p>
                     </details>
                   </div>
                   <div class="setting-ctrl">
@@ -499,6 +511,21 @@
                 </div>
 
                 <div id="settings-local-panel">
+                  <p class="muted-hint" id="local-unavailable" hidden>未找到本地推理程序。精简包请切换到“在线 API”。离线翻译需要完整包，仅添加 GGUF 文件无法运行。</p>
+                  <div id="model-library">
+                    <div class="model-actions">
+                      <strong>本地模型</strong>
+                      <input id="model-files" type="file" accept=".gguf" multiple hidden />
+                      <button class="btn btn-subtle btn-sm" id="btn-add-model">添加 GGUF…</button>
+                      <button class="btn btn-ghost btn-sm" id="btn-refresh-models">刷新</button>
+                    </div>
+                    <div class="model-selects">
+                      <label>实时与批量翻译<select class="input" id="local-tr"></select></label>
+                      <label>语境与审校<select class="input" id="local-rs"></select></label>
+                    </div>
+                    <div id="model-list"></div>
+                    <div id="model-feedback" class="muted-hint" role="status">导入会复制到 models 目录。移除的文件保留在 models/.removed/。</div>
+                  </div>
                   <div class="setting-row" data-setting-row="hardware_mode">
                     <div class="setting-copy">
                       <div class="setting-name">硬件加速</div>
@@ -616,7 +643,7 @@
               <section class="settings-section" id="sec-processes">
                 <header class="section-head">
                   <h3 class="section-title">模型进程</h3>
-                  <span class="section-meta">本地 llama-server 生命周期控制</span>
+                  <span class="section-meta" id="model-process-hint">管理本地模型的内存占用</span>
                 </header>
 
                 <table class="proc-table" aria-label="本地模型进程列表">
@@ -812,17 +839,22 @@
   <div class="modal-backdrop" role="dialog" aria-modal="true" id="modal-context" hidden>
     <div class="modal">
       <div class="modal-head">
-        <h3>编辑游戏语境档案</h3>
+        <h3>游戏语境</h3>
         <button class="btn-icon-sm" data-close-modal="modal-context">✕</button>
       </div>
-      <div class="form-stack">
-        <input class="input" id="ctx-genre" placeholder="游戏类型（如 角色扮演 / 视觉小说）" />
-        <input class="input" id="ctx-setting" placeholder="题材背景（如 中世纪奇幻 / 赛博朋克）" />
-        <input class="input" id="ctx-style" placeholder="语言风格（如 UI 简洁干练，对话口语自然）" />
-        <textarea class="textarea" id="ctx-summary" rows="2" placeholder="一句话游戏简介"></textarea>
-        <input class="input" id="ctx-characters" placeholder="主要角色（原文=译名，用逗号分隔）" />
-        <input class="input" id="ctx-terms" placeholder="专有名词（原文=译名，用逗号分隔）" />
-        <input class="input" id="ctx-notes" placeholder="翻译注意点（用逗号分隔）" />
+      <div class="context-form">
+        <label class="description-field">游戏简介 <span id="ctx-count"></span>
+          <textarea class="textarea" id="ctx-summary" spellcheck="false" placeholder="粘贴英文商店介绍、剧情梗概或世界观说明。支持多段文字，无需先翻译。"></textarea>
+          <span class="muted-hint">完整保存在项目中。翻译时只取简短的相关片段。</span>
+        </label>
+        <div class="form-stack">
+          <label>类型<input class="input" id="ctx-genre" placeholder="如 叙事冒险" /></label>
+          <label>背景<input class="input" id="ctx-setting" placeholder="如 1990 年代的伦敦" /></label>
+          <label>文风<input class="input" id="ctx-style" placeholder="如 旁白克制，对话口语化" /></label>
+          <label>角色译名<textarea rows="2" class="textarea" id="ctx-characters" placeholder="Ethan=伊桑，每行一条"></textarea></label>
+          <label>专有名词<textarea rows="2" class="textarea" id="ctx-terms" placeholder="Harbor=海港，每行一条"></textarea></label>
+          <label>翻译要求<textarea rows="2" class="textarea" id="ctx-notes" placeholder="如 保留角色称谓，每行一条"></textarea></label>
+        </div>
       </div>
       <div class="modal-foot">
         <button class="btn btn-ghost" data-close-modal="modal-context">取消</button>
@@ -840,8 +872,9 @@
       </div>
       <div class="form-stack">
         <button class="btn btn-primary" id="btn-modal-native-pick">浏览选择游戏文件夹…</button>
-        <div class="divider-text">或粘贴完整路径</div>
+        <div class="divider-text">或粘贴文件夹、游戏 .exe 的完整路径</div>
         <input class="input" id="modal-path-input" placeholder="例如 D:\Games\MyUnityGame" />
+        <div class="open-feedback" id="modal-open-status" role="status"></div>
       </div>
       <div class="modal-foot">
         <button class="btn btn-ghost" data-close-modal="modal-open-path">取消</button>
@@ -1029,6 +1062,6 @@
   <!-- Toast Container -->
   <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
 
-  <script type="module" src="/static/app.js?v=1.0.7"></script>
+  <script type="module" src="/static/app.js?v=1.0.7&amp;rev=r2"></script>
 </body>
 </html>

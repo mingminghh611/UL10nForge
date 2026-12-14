@@ -20,14 +20,14 @@ from pathlib import Path
 
 from ul10n.core.quality import is_translatable
 
-# Strictly Unity native display text components — nothing else
+# Strictly Unity native display text components — never include generic names like UILabel
+# that can collide with custom game scripts and pull non-UI/state strings into global dictionaries.
 _DISPLAY_SCRIPTS = frozenset({
     "TextMeshProUGUI",
     "TextMeshPro",
     "TMP_Text",
     "Text",
     "TextMesh",
-    "UILabel",
 })
 # Strictly official structured localization table MonoBehaviour classes (zero code pollution)
 _LOCALIZATION_SCRIPTS = frozenset({
@@ -58,8 +58,8 @@ _ASSEMBLY_QUALIFIED_RE = re.compile(
 )
 _UNITY_INTERNAL_RE = re.compile(
     r"^(?:"
-    r"UnityEngine\.|UnityEditor\.|Unity\.|System\.|TMPro\.|"
-    r"Assets/|Resources/|Prefabs/|Sounds/|Audio/|Sprites/|Textures/|Shaders/|Materials/|Animations?/|Scenes?/|Fonts\s*&\s*Materials/|"
+    r"UnityEngine\.|UnityEditor\.|Unity\.|System\.|TMPro\.|com\.unity\.|"
+    r"Assets/|Resources/|Packages/|Library/|StreamingAssets/|Prefabs/|Sounds/|Audio/|Sprites/|Textures/|Shaders/|Materials/|Animations?/|Scenes?/|Fonts\s*&\s*Materials/|"
     r"Hidden/|Standard(?:\s*\(Specular setup\))?$|Universal Render Pipeline|Sprites/Default|"
     r"\[[A-Za-z0-9_]+\.[A-Za-z0-9_]+\(\)\]|"
     r"\[(?:DEBUG|INFO|WARN|ERROR|TRACE|StyleSelectorPart)[:\s\]]|"
@@ -67,12 +67,17 @@ _UNITY_INTERNAL_RE = re.compile(
     r"<map\s+value=|\^\(|yyyy['\-]MM|"
     r"[A-Za-z0-9_]+_[A-Za-z0-9_]+(?:[:\s]|$)|"
     r"(?:Mouse [XY]|Mouse ScrollWheel|Fire[123]|Horizontal|Vertical|Submit|Cancel)$|"
+    r"(?:\d{3,4}\s*[x×]\s*\d{3,4}(?:\s*@?\s*\d+\s*Hz)?|\d+\s*Hz)$|"
+    r"(?:Direct3D|DirectX|Vulkan|OpenGL|Metal)(?:\s*\d+(?:\.\d+)?)?$|"
+    r"(?:Left|Right)(?:Shift|Control|Alt|Command|Bracket|Arrow)$|"
+    r"(?:Alpha|Keypad|Joystick(?:Button)?)\d+$|"
     r"Example\s*<sprite=|The\s*<(?:#|color=)[^>]+>count is:|"
     r"Lorem ipsum\b|Some random text\b|"
     r"http://|https://|www\."
     r")",
     re.IGNORECASE,
 )
+_SMART_STRING_RE = re.compile(r"\{[^{}\n]*:(?:plural|choose|list|p|c)\s*(?:\([^)]*\))?:", re.IGNORECASE)
 _DEBUG_LOG_RE = re.compile(
     r"(?:"
     r"NullReferenceException|ArgumentException|InvalidOperationException|StackTrace|"
@@ -104,6 +109,27 @@ _PLACEHOLDER_DEFAULT_TEXTS = frozenset({
     "B) New Label",
     "C) New Label",
     "D) New Label",
+    "Default",
+    "None",
+    "True",
+    "False",
+    "Null",
+    "Empty",
+    "Unknown",
+    "Undefined",
+    "NaN",
+    "Infinity",
+    "Debug",
+    "TODO",
+    "FIXME",
+    "Untitled",
+    "Main Camera",
+    "Directional Light",
+    "EventSystem",
+    "Canvas",
+    "GameObject",
+    "Transform",
+    "AudioListener",
 })
 _HTML_TAG_STRIP_RE = re.compile(r"</?[a-zA-Z][^>]*>")
 _VOWELS = frozenset("aeiouyAEIOUY")
@@ -190,7 +216,7 @@ def _looks_like_noise_display(text: str) -> bool:
     s = text.strip()
     if len(s) < 2 or len(s) > 1500 or _has_binary_or_surrogate(s) or not is_translatable(s):
         return True
-    if _ASSEMBLY_QUALIFIED_RE.search(s) or _UNITY_INTERNAL_RE.search(s) or _DEBUG_LOG_RE.search(s):
+    if _ASSEMBLY_QUALIFIED_RE.search(s) or _UNITY_INTERNAL_RE.search(s) or _DEBUG_LOG_RE.search(s) or _SMART_STRING_RE.search(s):
         return True
     plain = _HTML_TAG_STRIP_RE.sub(" ", s).strip()
     if not plain or _looks_like_keyboard_gibberish(plain):
@@ -374,12 +400,31 @@ def _scan_unitypy_env(
                     pass
                 continue
 
-        # Stripped IL2CPP build fallback — ONLY for confirmed `_DISPLAY_SCRIPTS` components
+        # Stripped IL2CPP build fallback — ONLY for confirmed native `_DISPLAY_SCRIPTS` components.
+        # Filter out UnityEvent (`m_OnCullStateChanged`) callback names & assembly-qualified tokens,
+        # and stop after extracting the component's single display string (`m_Text` / `m_text`).
         raw = obj.get_raw_data()
         if not raw:
             continue
-        for s in _scan_length_prefixed_utf8(raw):
-            if not add_fn(s, "ui"):
+        raw_strings = _scan_length_prefixed_utf8(raw)
+        # If an assembly-qualified UnityEvent signature appears, strings immediately before/after it are callback names
+        filtered_raw: list[str] = []
+        skip_next = False
+        for idx, s in enumerate(raw_strings):
+            if _ASSEMBLY_QUALIFIED_RE.search(s):
+                # Drop immediately preceding method-name token if it was a single ASCII identifier
+                if filtered_raw and " " not in filtered_raw[-1] and filtered_raw[-1].isascii():
+                    filtered_raw.pop()
+                skip_next = True
+                continue
+            if skip_next and " " not in s and s.isascii():
+                skip_next = False
+                continue
+            skip_next = False
+            filtered_raw.append(s)
+        for s in filtered_raw:
+            if not _looks_like_noise_display(s):
+                add_fn(s, "ui")
                 break
     return env_by_name
 

@@ -9,9 +9,10 @@ import time
 import webbrowser
 from pathlib import Path
 
+import httpx
 import uvicorn
 
-from ul10n import VERSION
+from ul10n import BUILD, VERSION
 from ul10n.core.db import GlobalStore
 from ul10n.server.app import create_app
 
@@ -24,6 +25,17 @@ def _is_port_listening(host: str, port: int) -> bool:
         with socket.create_connection((probe_host, port), timeout=0.4):
             return True
     except OSError:
+        return False
+
+
+def _is_our_instance(url: str) -> bool:
+    try:
+        with httpx.Client(timeout=1.5, trust_env=False) as client:
+            response = client.get(url + "/api/health")
+            return response.status_code == 200 and response.json() == {
+                "application": "UL10nForge", "build": BUILD,
+            }
+    except (ValueError, httpx.HTTPError):
         return False
 
 
@@ -65,10 +77,17 @@ def main() -> None:
         finally:
             gs.close()
 
-    url = f"http://{host}:{port}"
+    if not 1024 <= port <= 65535:
+        parser.error("端口应在 1024 至 65535 之间")
+    browser_host = "127.0.0.1" if host in ("0.0.0.0", "localhost") else host
+    if ":" in browser_host:
+        browser_host = f"[{browser_host}]"
+    url = f"http://{browser_host}:{port}"
 
     # Single-instance check: if an existing UL10nForge instance is already listening on this port, open it and exit
     if _is_port_listening(host, port):
+        if not _is_our_instance(url):
+            parser.error(f"端口 {port} 已被其他应用或不同版本占用。请关闭旧后台，或用 --port 指定其他端口。")
         print(f"UL10nForge 已在运行：{url}")
         if not args.no_browser:
             try:
@@ -78,6 +97,7 @@ def main() -> None:
         return
 
     app = create_app(app_root=app_root, allow_remote=args.allow_remote, bind_host=host)
+    app.state.services.listening_port = port
     try:
         if not args.no_overlay:
             from ul10n.overlay.hud import InGameOverlayHUD

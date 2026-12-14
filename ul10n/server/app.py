@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTex
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from ul10n import VERSION
+from ul10n import BUILD, VERSION
 from ul10n.core.exporter import export_entries_as_format
 from ul10n.core.fonts import get_font_option, list_fonts
 from ul10n.core.game_detector import detect_game, detect_protection_markers
@@ -51,6 +51,7 @@ from ul10n.engine.reviewer import is_high_risk_for_review, review_batch_and_refi
 from ul10n.engine.translator import TranslationPipeline
 from ul10n.server.state import AppServices
 from ul10n.server.live import LiveDispatcher
+from ul10n.server.model_library import register_model_library
 
 _MASK_PREFIX = "••••"
 _LOCAL_ORIGINS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -130,6 +131,10 @@ def _safe_parse_host(raw_host: str) -> str | None:
 
 class OpenProjectReq(BaseModel):
     game_dir: str
+
+
+class PickFolderReq(BaseModel):
+    game_dir: str = ""
 
 
 class DeployReq(BaseModel):
@@ -267,37 +272,33 @@ def _mask_settings_dict(settings: AppSettings) -> dict[str, Any]:
     return d
 
 
-def _pick_folder_native() -> str:
+def _pick_folder_native(initial: str = "") -> str:
     """Open Windows native folder picker in an isolated short-lived subprocess.
 
     Avoids multi-threaded `tk.Tk()` / `Tcl_AsyncDelete` crashes when the in-game
     overlay HUD is running its own Tkinter mainloop in the same process.
     """
     if not _PICKER_LOCK.acquire(blocking=False):
-        return ""
-    script = (
-        "import tkinter as tk; from tkinter import filedialog; "
-        "r = tk.Tk(); r.withdraw(); "
-        "try: r.attributes('-topmost', True)\n"
-        "except Exception: pass\n"
-        "p = filedialog.askdirectory(title='选择 Unity 游戏文件夹') or ''; "
-        "r.destroy(); print(p, end='')"
-    )
+        raise RuntimeError("已有文件夹选择窗口，请切换到该窗口完成选择")
     try:
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+        picker = Path(__file__).with_name("folder_picker.py")
         res = subprocess.run(
-            [sys.executable, "-c", script],
+            [sys.executable, "-X", "utf8", str(picker), initial],
             capture_output=True,
-            text=True,
             encoding="utf-8",
             errors="replace",
             timeout=180,
-            creationflags=flags,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        return (res.stdout or "").strip() if res.returncode == 0 else ""
-    except Exception as exc:
-        _LOG.warning("Native folder picker failed: %s", exc)
-        return ""
+        if res.returncode:
+            _LOG.error("Folder picker exited %s: %s", res.returncode, res.stderr[-1200:])
+            raise RuntimeError("系统文件夹窗口启动失败，请粘贴游戏目录路径后按回车")
+        return res.stdout.strip()
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("文件夹选择已超时，请重新打开或粘贴目录路径") from exc
+    except OSError as exc:
+        _LOG.exception("Could not start folder picker")
+        raise RuntimeError("不能启动文件夹选择器，请粘贴目录路径") from exc
     finally:
         _PICKER_LOCK.release()
 
@@ -308,12 +309,10 @@ def _content_disposition(filename: str) -> str:
     return f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}"
 
 
-def _safe_prewarm(svc: AppServices, hardware_mode: str, parallel_slots: int | None = None) -> None:
+def _safe_prewarm(svc: AppServices) -> None:
     try:
-        svc.runtime.ensure_local_server("translate", hardware_mode=hardware_mode, parallel_slots=parallel_slots)
         cfg = svc.settings()
-        if cfg.translate_role.mode == "local":
-            svc.runtime.acquire_live_translate_client(cfg)
+        svc.runtime.acquire_live_translate_client(cfg)
     except Exception:
         pass
 
@@ -337,10 +336,14 @@ def create_app(
         try:
             yield
         finally:
+            # Stop local llama-server first so any in-flight local live workers unblock immediately,
+            # then drain live dispatcher before closing SQLite stores in svc.shutdown().
+            await asyncio.to_thread(svc.runtime.stop_all)
             await asyncio.to_thread(live.close)
             await asyncio.to_thread(svc.shutdown)
 
     app = FastAPI(title="UL10nForge", version=VERSION, lifespan=lifespan)
+    register_model_library(app, svc)
     session_token = secrets.token_urlsafe(24)
     app.state.services = svc
     app.state.session_token = session_token
@@ -475,6 +478,10 @@ def create_app(
         result = await live.translate(project_id, [raw_text[:_MAX_XUAT_ITEM_CHARS]])
         return PlainTextResponse(result[0])
 
+    @app.get("/api/health")
+    async def health():
+        return {"application": "UL10nForge", "build": BUILD}
+
     @app.get("/api/projects")
     async def list_projects():
         projects = svc.global_store.list_projects()
@@ -491,9 +498,13 @@ def create_app(
         }
 
     @app.post("/api/projects/pick-folder")
-    async def pick_folder():
-        selected = await asyncio.to_thread(_pick_folder_native)
-        return {"path": selected}
+    async def pick_folder(req: PickFolderReq | None = None):
+        initial = req.game_dir.strip().strip('"') if req else ""
+        try:
+            selected = await asyncio.to_thread(_pick_folder_native, initial)
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"path": selected, "cancelled": not selected}
 
     @app.post("/api/projects/open")
     async def open_project(req: OpenProjectReq):
@@ -501,8 +512,10 @@ def create_app(
         if not raw_path:
             raise HTTPException(status_code=400, detail="请填写游戏目录")
         p = Path(raw_path)
+        if p.suffix.lower() == ".exe" and p.is_file():
+            p = p.parent
         if not p.is_dir():
-            raise HTTPException(status_code=400, detail="请选择有效的游戏文件夹路径")
+            raise HTTPException(status_code=400, detail="目录不存在，请粘贴游戏文件夹或游戏 .exe 的完整路径")
         project, import_stats = await asyncio.to_thread(svc.open_game_dir, str(p))
         store = svc.project_store(project.id)
         diag = await asyncio.to_thread(svc.get_project_diagnostics, project)
@@ -735,13 +748,8 @@ def create_app(
             except Exception as exc:
                 raise HTTPException(status_code=409, detail=f"启动前刷新字体或插件失败：{exc}") from exc
 
-        # Pre-warm local translation engine asynchronously so first in-game live text never cold-stalls
-        cfg = svc.settings()
-        if cfg.translate_role.mode == "local":
-            threading.Thread(
-                target=lambda: _safe_prewarm(svc, cfg.hardware_mode, cfg.local_concurrency),
-                daemon=True,
-            ).start()
+        # Build the HTTP pool (including the CA context) before the first game line.
+        threading.Thread(target=_safe_prewarm, args=(svc,), daemon=True).start()
 
         # Pure-ASCII NTFS junction bridge prevents Unity Mono HarmonyX `Illegal byte sequence` crash
         # when launching games stored inside Japanese/Chinese/non-ASCII folders!
@@ -861,9 +869,30 @@ def create_app(
 
     # ── Entries (View / Search / Edit / Lock / Restore / Skip / Replace / Retranslate / Bulk) ──
 
+    @app.post("/api/projects/{project_id}/dialogue-repair")
+    async def repair_dialogue(project_id: str, apply: bool = False):
+        project = svc.global_store.get_project(project_id)
+        if not project:
+            raise HTTPException(404, "项目不存在")
+
+        def repair(pid):
+            if svc.tasks.running_project_id() == pid:
+                raise RuntimeError("请等待当前任务完成，再整理串译")
+            result = svc.project_store(pid).repair_dialogue(apply=apply)
+            if apply and any(result.values()):
+                svc.invalidate_entry_cache(pid)
+                svc._sync_xuat_if_enabled(project)
+            return result
+
+        try:
+            return await asyncio.to_thread(live.exclusive, repair, project_id)
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
     @app.get("/api/projects/{project_id}/entries")
     async def list_entries(
         project_id: str,
+        entry_id: int | None = None,
         status: str = "all",
         source: str = "all",
         extra_filter: str = "",
@@ -874,6 +903,9 @@ def create_app(
         if not svc.global_store.get_project(project_id):
             raise HTTPException(status_code=404, detail="项目不存在")
         store = svc.project_store(project_id)
+        if entry_id is not None:
+            entry = store.get_by_id(entry_id)
+            return {"entries": [entry.to_dict()] if entry else [], "total": int(bool(entry)), "stats": store.stats()}
         entries, total = store.query_entries(
             status=status,
             source=source,
@@ -1099,12 +1131,6 @@ def create_app(
             max_tokens=cfg.translate_role.max_tokens,
             quote_style=cfg.quote_style,
         )
-        # Neighbor map for dialogue coherence
-        prev_map: dict[int, list[str]] = {}
-        for i, e in enumerate(targets):
-            if e.id is not None:
-                prev_map[e.id] = [targets[j].original for j in range(max(0, i - 2), i)]
-
         client = svc.runtime.create_client_for_role("translate", cfg)
         desired_workers = (
             cfg.cloud_concurrency
@@ -1137,7 +1163,6 @@ def create_app(
                 glossary=glossary,
                 glossary_matcher=matcher,
                 exclusion_matcher=excl_matcher,
-                prev_originals=prev_map.get(entry.id or -1),
             )
             svc.put_cached_entry(project_id, oc.entry)
             return oc
@@ -1474,7 +1499,11 @@ def create_app(
             emit()
             client = svc.runtime.create_client_for_role("reason", cfg)
             try:
-                ctx = infer_game_context(client, entries, game_name=project.name)
+                inferred = infer_game_context(client, entries, game_name=project.name)
+                ctx = store.load_context()
+                for field in ("game_name", "summary", "style", "genre", "setting", "notes", "characters", "terms"):
+                    if not getattr(ctx, field):
+                        setattr(ctx, field, getattr(inferred, field))
                 store.save_context(ctx)
                 synced = sync_context_terms_to_glossary(ctx, store)
                 svc.invalidate_translation_cache(project_id)
@@ -1997,17 +2026,21 @@ def create_app(
                 merged[k] = v
         updated = AppSettings.from_dict(merged)
         updated.font_id = get_font_option(svc.app_root, updated.font_id).id
+        for before, after in ((old.translate_role, updated.translate_role), (old.reason_role, updated.reason_role)):
+            if after.local_model and after.local_model != before.local_model:
+                if not any(p.name == after.local_model for p in svc.runtime.local_models()):
+                    raise HTTPException(400, "所选模型已不存在，请刷新列表")
         svc.global_store.save_settings(updated)
         if old.hardware_mode != updated.hardware_mode:
             await asyncio.to_thread(svc.runtime.stop_models)
         else:
-            if (old.translate_role.mode == "local" and updated.translate_role.mode == "api") or (
+            if old.translate_role.local_model != updated.translate_role.local_model or (old.translate_role.mode == "local" and updated.translate_role.mode == "api") or (
                 old.local_concurrency != updated.local_concurrency and updated.translate_role.mode == "local"
             ):
                 await asyncio.to_thread(svc.runtime.stop_role, "translate")
             elif old.translate_role != updated.translate_role or old.cloud_concurrency != updated.cloud_concurrency:
                 await asyncio.to_thread(svc.runtime.invalidate_client_pool, "translate")
-            if (updated.disable_reasoning and not old.disable_reasoning) or (
+            if old.reason_role.local_model != updated.reason_role.local_model or (updated.disable_reasoning and not old.disable_reasoning) or (
                 old.reason_role.mode == "local" and updated.reason_role.mode == "api"
             ):
                 await asyncio.to_thread(svc.runtime.stop_role, "reason")
@@ -2027,6 +2060,7 @@ def create_app(
         font_sync_error = ""
         if (
             old.font_id != updated.font_id
+            or old.translate_role.mode != updated.translate_role.mode
             or old.cloud_concurrency != updated.cloud_concurrency
             or old.local_concurrency != updated.local_concurrency
         ) and svc.active_project_id:
@@ -2090,15 +2124,18 @@ def create_app(
     async def start_runtime(req: RuntimeRoleReq):
         role = req.role if req.role in ("translate", "reason") else "translate"
         cur_cfg = svc.settings()
+        if getattr(cur_cfg, role + "_role").mode != "local":
+            raise HTTPException(409, "当前使用在线 API，请先切换到本地离线")
         try:
             await asyncio.to_thread(
                 svc.runtime.ensure_local_server,
                 role,
                 hardware_mode=cur_cfg.hardware_mode,
+                local_model=getattr(cur_cfg, role + "_role").local_model,
                 parallel_slots=(cur_cfg.local_concurrency if role == "translate" else 1),
             )
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        except (FileNotFoundError, RuntimeError) as exc:
+            raise HTTPException(409, str(exc)) from exc
         return {"ok": True, "runtime": svc.runtime_status()}
 
     @app.post("/api/runtime/stop")
