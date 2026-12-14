@@ -29,6 +29,9 @@ from ul10n.core.game_detector import _parse_unity_tuple
 
 _LEGACY_SDF_MAGIC = b"UL10NSDF"
 _LEGACY_SDF_VERSION = 1
+_IL2CPP_METADATA_MAGIC = 0xFAB11BAF
+# Highest IL2CPP global-metadata.dat version supported by bundled BepInEx 6 / Cpp2IL
+MAX_SUPPORTED_IL2CPP_METADATA_VERSION = 106
 
 # Exact Windows Registry font title -> Unity Font.GetOSInstalledFontNames() family mapping
 _WIN_CJK_FONT_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -117,6 +120,35 @@ class GameFontProfile:
     has_ngui: bool = True
     has_fairygui: bool = True
     has_ui_elements: bool = True
+    has_imgui_primary: bool = False
+    has_textmesh_primary: bool = False
+    il2cpp_metadata_version: int | None = None
+
+
+def read_il2cpp_metadata_version(game_dir: str | Path) -> int | None:
+    """Read only the 8-byte IL2CPP global-metadata.dat header and return its format version (or None)."""
+    root = Path(game_dir)
+    if not root.is_dir():
+        return None
+    from ul10n.core.game_detector import _find_unity_layout
+
+    _, data_dir = _find_unity_layout(root)
+    if data_dir is None:
+        return None
+    meta_path = data_dir / "il2cpp_data" / "Metadata" / "global-metadata.dat"
+    if not meta_path.is_file() or meta_path.is_symlink():
+        return None
+    try:
+        with meta_path.open("rb") as fh:
+            head = fh.read(8)
+        if len(head) < 8:
+            return None
+        magic, version = struct.unpack("<Ii", head)
+        if magic != _IL2CPP_METADATA_MAGIC or version <= 0 or version > 1000:
+            return None
+        return version
+    except OSError:
+        return None
 
 
 def _scan_file_markers(path: Path, markers: tuple[bytes, ...], max_bytes: int = 80 * 1024 * 1024) -> set[bytes]:
@@ -177,8 +209,24 @@ def inspect_game_font_profile(
         b"GetOSInstalledFontNames",
     )
 
+    ui_framework_markers = (
+        b"\x00OnGUI\x00",
+        b"\x00GUIStyle\x00",
+        b"\x00GUILayout\x00",
+        b"\x00GUIContent\x00",
+        b"\x00TextMesh\x00",
+        b"\x00TMP_Text\x00",
+        b"\x00TextMeshProUGUI\x00",
+        b"\x00UnityEngine.UI\x00",
+        b"\x00CanvasScaler\x00",
+        b"\x00GraphicRaycaster\x00",
+        b"\x00UIDocument\x00",
+    )
+
     found: set[bytes] = set()
+    ui_hits: set[bytes] = set()
     tmp_assembly = ""
+    il2cpp_meta_ver: int | None = None
 
     has_ngui = True
     has_fairygui = True
@@ -187,7 +235,10 @@ def inspect_game_font_profile(
     if runtime_type == "il2cpp":
         meta_path = data_dir / "il2cpp_data" / "Metadata" / "global-metadata.dat"
         if meta_path.is_file():
-            found = _scan_file_markers(meta_path, markers)
+            il2cpp_meta_ver = read_il2cpp_metadata_version(root)
+            all_hits = _scan_file_markers(meta_path, markers + ui_framework_markers)
+            found = all_hits & set(markers)
+            ui_hits = all_hits & set(ui_framework_markers)
             if b"TMP_FontAsset" in found:
                 tmp_assembly = "Unity.TextMeshPro" if (ver and ver >= (2022, 0, 0)) else "Unity.TextMeshPro.dll"
         # CRITICAL STABILITY RULE: Never enable UIElements / NGUI / FairyGUI hooks on IL2CPP!
@@ -209,12 +260,13 @@ def inspect_game_font_profile(
                     has_ui_elements = False
                 for ac_name in ("Assembly-CSharp.dll", "Assembly-CSharp-firstpass.dll"):
                     ac_p = managed / ac_name
-                    if (not has_ngui or not has_fairygui) and ac_p.is_file():
-                        ng_hits = _scan_file_markers(
-                            ac_p,
-                            (b"UILabel", b"NGUIText", b"UIWidget", b"UIRect", b"FairyGUI"),
-                            max_bytes=24 * 1024 * 1024,
+                    if ac_p.is_file():
+                        scan_tokens = (
+                            (b"UILabel", b"NGUIText", b"UIWidget", b"UIRect", b"FairyGUI")
+                            + ui_framework_markers
                         )
+                        ng_hits = _scan_file_markers(ac_p, scan_tokens, max_bytes=24 * 1024 * 1024)
+                        ui_hits |= ng_hits & set(ui_framework_markers)
                         # Require NGUI core markers alongside UILabel so custom game scripts named UILabel don't false-trigger
                         if b"UILabel" in ng_hits and (b"NGUIText" in ng_hits or b"UIWidget" in ng_hits or b"UIRect" in ng_hits):
                             has_ngui = True
@@ -270,6 +322,24 @@ def inspect_game_font_profile(
         )
     )
 
+    has_standard_ui = bool(
+        ui_hits
+        & {
+            b"\x00TMP_Text\x00",
+            b"\x00TextMeshProUGUI\x00",
+            b"\x00UnityEngine.UI\x00",
+            b"\x00CanvasScaler\x00",
+            b"\x00GraphicRaycaster\x00",
+            b"\x00UIDocument\x00",
+        }
+    )
+    has_imgui_primary = (
+        (b"\x00OnGUI\x00" in ui_hits)
+        and bool(ui_hits & {b"\x00GUIStyle\x00", b"\x00GUILayout\x00", b"\x00GUIContent\x00"})
+        and not has_standard_ui
+    )
+    has_textmesh_primary = (b"\x00TextMesh\x00" in ui_hits) and not has_standard_ui
+
     return GameFontProfile(
         has_tmp=has_tmp,
         tmp_schema=tmp_schema,
@@ -280,6 +350,9 @@ def inspect_game_font_profile(
         has_ngui=has_ngui,
         has_fairygui=has_fairygui,
         has_ui_elements=has_ui_elements,
+        has_imgui_primary=has_imgui_primary,
+        has_textmesh_primary=has_textmesh_primary,
+        il2cpp_metadata_version=il2cpp_meta_ver,
     )
 
 

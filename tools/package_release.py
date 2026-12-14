@@ -25,7 +25,7 @@ UPDATE = """UL10nForge v1.0.7 更新说明
 
 核心更新：
 1. 安全加固：静态扫描严格只读/限速/防损坏包与防词库污染，移除运行时 PowerShell，新增 UNC/SSRF/CSP 与第三方代理 DLL 冲突保护。
-2. 兼容性修复：解决部分 IL2CPP/Mono 游戏启动报错、黑屏、输入框与交互无响应问题；增强 Unity 6 / 团结引擎 / 旧版 Unity 检测及 8 项故障诊断与一键修复。
+2. 兼容性修复：解决部分 IL2CPP/Mono 游戏启动报错、黑屏、输入框与交互无响应问题；增强 Unity 6 / 团结引擎 / 旧版 Unity 检测，支持 Mono 纯 IMGUI/TextMesh 自动适配及新版 IL2CPP metadata（> v106）/ IL2CPP IMGUI 明确预检提示与一键修复。
 3. 体验升级：修复选择游戏目录无响应与旧版对白串译，支持工作台快速改译、整理串译、多段语境与本地 GGUF 模型库；新增 ModelScope 国内模型下载链接。
 完整说明见 docs/RELEASE_NOTES_v1.0.7.md。
 """

@@ -380,7 +380,7 @@ class AppServices:
             runtime_type=info.runtime_type,
             executable=info.executable,
             arch=info.arch,
-            expected_server_port=cfg.server_port,
+            expected_server_port=(self.listening_port or cfg.server_port),
             hook_deployed=project.hook_deployed,
         )
         diag["is_unity"] = info.is_unity

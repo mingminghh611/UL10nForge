@@ -10,7 +10,7 @@
 
 - **修复启动报错与黑屏**：IL2CPP 插件不再在 `Load()` 中同步修改场景/字体，并屏蔽精简版 IL2CPP 缺失 `CreateDynamicFontFromOSFont` 引发的崩溃；IL2CPP 强制禁用易崩的 UIElements/NGUI/FairyGUI 钩子，Mono 自动写入 `HideManagerGameObject = true` 并在无 UIElements 模块的旧版 Unity 下自动关闭该钩子。
 - **修复交互没反应与对话卡死**：Mono 补丁跳过所有 XUnity `*_Hook` 栈帧（修复 `TextField_htmlText_Hook` 等误判），刷新文本时跳过 `InputField` 输入框与未激活/空字体节点；`UL10nForgeTranslate` 增加异常兜底与批次长度安全对齐，避免触发 XUnity 5 次错误停服。
-- **扩展引擎检测与一键修复**：支持 Unity 6 `FindObjectsByType`、团结引擎（`t\d+`）、旧版单文件 Unity 5/2017 版本探测、ARM64 拦截、多 `*_Data` 匹配与嵌套反作弊识别；部署前保护第三方 `winhttp.dll`/`version.dll` 与 BepInEx 5/6 混装，新增 8 类日志故障诊断并在一键修复中支持自动补装缺失加载器与清理损坏的 IL2CPP `interop`/`cache`。
+- **扩展引擎检测、IMGUI 自动适配与精准预检**：支持 Unity 6 `FindObjectsByType`、团结引擎（`t\d+`）、旧版单文件 Unity 5/2017 版本探测、ARM64 拦截、多 `*_Data` 匹配与嵌套反作弊识别；自动识别以 IMGUI（`OnGUI`）/ `TextMesh` 为主的游戏——Mono 版自动开启对应实时翻译钩子（常规 UGUI/TMP 游戏保持关闭、零额外开销），IL2CPP 版及新版 Unity 6000.6+（`global-metadata.dat > v106`）会在启动前直接给出明确说明而不误导点击“一键修复”。部署前保护第三方 `winhttp.dll`/`version.dll` 与 BepInEx 5/6 混装，并在一键修复中支持补装缺失加载器与清理损坏的 IL2CPP 缓存。
 
 ## 三、工作台与翻译体验改进
 

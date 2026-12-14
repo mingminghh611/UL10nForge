@@ -603,6 +603,12 @@ function renderWorkbench() {
       "endpoint_init_failed",
       "xuat_spam_shutdown",
       "from_lang_mismatch",
+      "missing_loader_files",
+      "arch_mismatch",
+      "il2cpp_interop_corrupt",
+      "textgetter_softlock",
+      "canvas_rebuild_loop",
+      "port_mismatch",
     ]);
     const canRepair = isUnity && severeIssues.some((i) => REPAIRABLE_CODES.has(i.code));
     if (warnLines.length) {

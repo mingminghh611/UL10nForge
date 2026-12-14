@@ -546,5 +546,122 @@ def test_static_security_audit_passes_with_zero_findings():
     assert findings == [], f"Static security audit reported issues: {findings}"
 
 
+# ── Task 7: Unity 6000.6 IL2CPP Metadata v108 & IMGUI/TextMesh Auto-Detection ──
+
+
+def test_il2cpp_metadata_v108_preflight_and_log_diagnostics(tmp_path: Path):
+    """Unity 6000.6+ IL2CPP metadata v108 must be detected pre-flight and from logs without misleading cache-corrupt advice."""
+    from ul10n.core.font_compat import read_il2cpp_metadata_version
+    from ul10n.core.hook_deployer import inspect_hook_diagnostics
+
+    g = tmp_path / "Unity66Game"
+    meta = g / "Unity66Game_Data" / "il2cpp_data" / "Metadata" / "global-metadata.dat"
+    meta.parent.mkdir(parents=True)
+    meta.write_bytes(
+        struct.pack("<Ii", 0xFAB11BAF, 108)
+        + b"\x00OnGUI\x00GUIStyle\x00GUILayout\x00GUIContent\x00TextMesh\x00"
+    )
+    (g / "Unity66Game.exe").write_bytes(b"MZ")
+    (g / "GameAssembly.dll").write_bytes(b"MZ")
+
+    assert read_il2cpp_metadata_version(g) == 108
+
+    # 1. Pre-flight (before any BepInEx log exists) must already warn about v108 & IL2CPP IMGUI
+    diag_pre = inspect_hook_diagnostics(g, loader="bepinex", runtime_type="il2cpp", arch="x64")
+    codes_pre = [i["code"] for i in diag_pre["issues"]]
+    assert "il2cpp_metadata_unsupported" in codes_pre
+    assert "il2cpp_imgui_unsupported" in codes_pre
+    assert "il2cpp_interop_corrupt" not in codes_pre
+    assert diag_pre["healthy"] is False
+
+    # 2. Post-launch with exact BepInEx 6.0.0-be.793 v108 failure log must NOT misdiagnose as corrupt cache
+    log = g / "BepInEx" / "LogOutput.log"
+    log.parent.mkdir(parents=True)
+    log.write_text(
+        "[Error  :InteropManager] Failed to generate Il2Cpp interop assemblies: "
+        "System.FormatException: Unsupported metadata version found! We support 23-106, got 108\n"
+        "[Fatal  :   BepInEx] Unable to execute IL2CPP chainloader, no plugins will be loaded\n",
+        encoding="utf-8",
+    )
+    diag_post = inspect_hook_diagnostics(g, loader="bepinex", runtime_type="il2cpp", arch="x64")
+    codes_post = [i["code"] for i in diag_post["issues"]]
+    assert codes_post.count("il2cpp_metadata_unsupported") == 1
+    assert "il2cpp_interop_corrupt" not in codes_post
+
+
+def test_mono_imgui_and_textmesh_primary_game_auto_enables_hooks(tmp_path: Path):
+    """Mono games using IMGUI (OnGUI/GUIStyle) & TextMesh without UGUI/TMP must auto-enable EnableIMGUI & EnableTextMesh."""
+    from ul10n.core.font_compat import inspect_game_font_profile
+    from ul10n.core.game_detector import detect_game
+    from ul10n.core.hook_deployer import deploy_hook
+
+    g = tmp_path / "ImguiMonoGame"
+    managed = g / "ImguiMonoGame_Data" / "Managed"
+    managed.mkdir(parents=True)
+    _make_fake_pe(g / "ImguiMonoGame.exe", 0x8664)
+    _make_fake_pe(g / "UnityPlayer.dll", 0x8664)
+    (g / "ImguiMonoGame_Data" / "globalgamemanagers").write_bytes(b"\x002022.3.20f1\x00")
+    for dll in ("mscorlib.dll", "System.dll", "UnityEngine.dll", "UnityEngine.CoreModule.dll", "UnityEngine.IMGUIModule.dll"):
+        (managed / dll).write_bytes(b"MZ")
+    (managed / "Assembly-CSharp.dll").write_bytes(
+        b"MZ\x00OnGUI\x00GUIStyle\x00GUILayout\x00GUIContent\x00TextMesh\x00"
+    )
+
+    prof = inspect_game_font_profile(g, "mono", "2022.3.20f1")
+    assert prof.has_imgui_primary is True
+    assert prof.has_textmesh_primary is True
+
+    info = detect_game(g)
+    res = deploy_hook(info, app_root=APP_ROOT, project_id="imgui1", server_port=18765, loader="bepinex")
+    ini = Path(res.config_path).read_text(encoding="utf-8")
+    assert "EnableIMGUI=True" in ini
+    assert "EnableTextMesh=True" in ini
+
+
+def test_standard_mono_ugui_tmp_game_keeps_imgui_and_textmesh_disabled(tmp_path: Path):
+    """Normal Mono games with UGUI/TMP must keep EnableIMGUI=False and EnableTextMesh=False to prevent stutter/debug noise."""
+    from ul10n.core.font_compat import inspect_game_font_profile
+    from ul10n.core.game_detector import detect_game
+    from ul10n.core.hook_deployer import deploy_hook
+
+    g = tmp_path / "StandardMonoGame"
+    managed = g / "StandardMonoGame_Data" / "Managed"
+    managed.mkdir(parents=True)
+    _make_fake_pe(g / "StandardMonoGame.exe", 0x8664)
+    _make_fake_pe(g / "UnityPlayer.dll", 0x8664)
+    (g / "StandardMonoGame_Data" / "globalgamemanagers").write_bytes(b"\x002022.3.20f1\x00")
+    for dll in ("mscorlib.dll", "System.dll", "UnityEngine.dll", "UnityEngine.CoreModule.dll", "UnityEngine.UI.dll", "Unity.TextMeshPro.dll"):
+        (managed / dll).write_bytes(b"MZ")
+    (managed / "Assembly-CSharp.dll").write_bytes(
+        b"MZ\x00OnGUI\x00GUIStyle\x00TextMesh\x00TextMeshProUGUI\x00UnityEngine.UI\x00"
+    )
+
+    prof = inspect_game_font_profile(g, "mono", "2022.3.20f1")
+    assert prof.has_imgui_primary is False
+    assert prof.has_textmesh_primary is False
+
+    info = detect_game(g)
+    res = deploy_hook(info, app_root=APP_ROOT, project_id="std1", server_port=18765, loader="bepinex")
+    ini = Path(res.config_path).read_text(encoding="utf-8")
+    assert "EnableIMGUI=False" in ini
+    assert "EnableTextMesh=False" in ini
+
+
+def test_il2cpp_never_enables_imgui_hook_even_when_imgui_primary():
+    """XUnity IL2CPP has no IMGUIHooks; EnableIMGUI and EnableTextMesh must stay False on IL2CPP."""
+    from ul10n.core.hook_deployer import _build_xuat_config
+
+    ini = _build_xuat_config(
+        endpoint_url="http://127.0.0.1:18765/xuat/translate/p1",
+        fallback_tmp_font_rel="",
+        is_il2cpp=True,
+        enable_imgui=True,
+        enable_textmesh=True,
+    )
+    assert "EnableIMGUI=False" in ini
+    assert "EnableTextMesh=False" in ini
+
+
+
 
 

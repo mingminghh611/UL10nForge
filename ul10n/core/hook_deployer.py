@@ -17,10 +17,12 @@ from typing import Any
 
 from ul10n.core.font_compat import (
     GameFontProfile,
+    MAX_SUPPORTED_IL2CPP_METADATA_VERSION,
     ensure_dual_schema_bundle,
     export_legacy_sdf_pack,
     font_stamp_signature,
     inspect_game_font_profile,
+    read_il2cpp_metadata_version,
     resolve_available_ugui_font,
 )
 from ul10n.core.fonts import DEFAULT_FONT_ID, resolve_bundle_file, resolve_sdf_source_bundle
@@ -207,6 +209,7 @@ def _build_xuat_config(
     enable_ngui: bool | None = None,
     enable_fairygui: bool | None = None,
     enable_textmesh: bool = False,
+    enable_imgui: bool = False,
     live_concurrency: int = 8,
     use_fast_endpoint: bool = True,
 ) -> str:
@@ -259,6 +262,7 @@ def _build_xuat_config(
     # as Il2CppInterop Harmony patches on stripped/optional UI modules frequently cause boot crashes & black screens.
     extra_fw = "False" if is_il2cpp else ("True" if (enable_ui_elements is None or enable_ui_elements) else "False")
     tm_fw = "True" if (enable_textmesh and not is_il2cpp) else "False"
+    imgui_fw = "True" if (enable_imgui and not is_il2cpp) else "False"
     ngui_fw = "False" if is_il2cpp else ("True" if (enable_ngui is None or enable_ngui) else "False")
     fairy_fw = "False" if is_il2cpp else ("True" if (enable_fairygui is None or enable_fairygui) else "False")
     text_getter_compat = "False" if is_il2cpp else "True"
@@ -283,7 +287,7 @@ def _build_xuat_config(
         "EnableTextMeshPro=True\n"
         f"EnableTextMesh={tm_fw}\n"
         f"EnableFairyGUI={fairy_fw}\n"
-        "EnableIMGUI=False\n"
+        f"EnableIMGUI={imgui_fw}\n"
         "\n"
         "[Behaviour]\n"
         "MaxCharactersPerTranslation=1200\n"
@@ -798,6 +802,8 @@ def deploy_hook(
         enable_ui_elements=font_profile.has_ui_elements,
         enable_ngui=font_profile.has_ngui,
         enable_fairygui=font_profile.has_fairygui,
+        enable_textmesh=font_profile.has_textmesh_primary,
+        enable_imgui=font_profile.has_imgui_primary,
         live_concurrency=live_concurrency,
         use_fast_endpoint=has_fast_ep,
     )
@@ -934,6 +940,8 @@ def refresh_hook_config(
         enable_ui_elements=font_profile.has_ui_elements,
         enable_ngui=font_profile.has_ngui,
         enable_fairygui=font_profile.has_fairygui,
+        enable_textmesh=font_profile.has_textmesh_primary,
+        enable_imgui=font_profile.has_imgui_primary,
         live_concurrency=live_concurrency,
         use_fast_endpoint=has_fast_ep,
     )
@@ -1116,6 +1124,8 @@ def build_standalone_patch_zip(
             enable_ui_elements=profile.has_ui_elements,
             enable_ngui=profile.has_ngui,
             enable_fairygui=profile.has_fairygui,
+            enable_textmesh=profile.has_textmesh_primary,
+            enable_imgui=profile.has_imgui_primary,
         )
         out_zf.writestr(cfg_rel, cfg_text.encode("utf-8"))
         out_zf.writestr(f"{tr_prefix}/00_UL10nForge.txt", curated_dict_text.encode("utf-8"))
@@ -1275,6 +1285,34 @@ def inspect_hook_diagnostics(
             "detail": "当前内置的 BepInEx / MelonLoader 套件仅支持 Windows x64 / x86 Unity 游戏，ARM64 原生程序无法加载。",
         })
 
+    # Pre-flight IL2CPP metadata version & IMGUI-only framework checks (strictly read-only)
+    il2cpp_meta_unsupported = False
+    if (runtime_type or "").lower() == "il2cpp":
+        meta_ver = read_il2cpp_metadata_version(root)
+        if meta_ver is not None and meta_ver > MAX_SUPPORTED_IL2CPP_METADATA_VERSION:
+            il2cpp_meta_unsupported = True
+            issues.append({
+                "code": "il2cpp_metadata_unsupported",
+                "severity": "error",
+                "title": f"暂不支持新版 Unity IL2CPP 元数据格式（v{meta_ver}，当前加载器上限 v{MAX_SUPPORTED_IL2CPP_METADATA_VERSION}）",
+                "detail": (
+                    f"该游戏使用较新的 Unity 6（如 6000.6+，global-metadata.dat v{meta_ver}），"
+                    f"当前内置的 BepInEx 6 / Cpp2IL 最高仅支持至 v{MAX_SUPPORTED_IL2CPP_METADATA_VERSION}，"
+                    "会导致实时翻译插件全部无法加载（并非贴图文字）。需等待上游 BepInEx / Cpp2IL 正式发布支持版本后升级套件。"
+                ),
+            })
+        prof = inspect_game_font_profile(root, "il2cpp")
+        if prof.has_imgui_primary:
+            issues.append({
+                "code": "il2cpp_imgui_unsupported",
+                "severity": "warn",
+                "title": "检测到该 IL2CPP 游戏主要使用 IMGUI（OnGUI）绘制界面",
+                "detail": (
+                    "XUnity.AutoTranslator 的 IL2CPP 版本原生未实现 IMGUI 钩子（仅 Mono 版支持），"
+                    "因此由 OnGUI 绘制的英文界面与对话可能无法被实时捕获。"
+                ),
+            })
+
     chosen_loader = (loader or "bepinex").lower()
     if not hook_deployed:
         if chosen_loader == "bepinex" and (root / "winhttp.dll").is_file() and not (root / "BepInEx" / "core").is_dir():
@@ -1357,7 +1395,24 @@ def inspect_hook_diagnostics(
                 "detail": "加载器或插件位数与游戏主程序不匹配。请点击「一键修复」重新按当前游戏架构部署插件。",
             })
 
-        if (
+        m_meta = re.search(
+            r"Unsupported metadata version found!\s*We support\s*([0-9\-]+),\s*got\s*(\d+)",
+            log_text,
+            re.IGNORECASE,
+        )
+        if m_meta:
+            if not il2cpp_meta_unsupported:
+                il2cpp_meta_unsupported = True
+                issues.append({
+                    "code": "il2cpp_metadata_unsupported",
+                    "severity": "error",
+                    "title": f"暂不支持新版 Unity IL2CPP 元数据格式（v{m_meta.group(2)}，当前加载器支持 {m_meta.group(1)}）",
+                    "detail": (
+                        "BepInEx / Cpp2IL 日志报告元数据版本超出当前加载器上限，导致插件链全部未加载（并非贴图文字，点击一键修复无法绕过）。"
+                        "需等待上游 BepInEx / Cpp2IL 发布新版后升级插件套件。"
+                    ),
+                })
+        elif (
             ("Il2CppInterop" in log_text or "Cpp2IL" in log_text or "Il2CppAssemblyGenerator" in log_text)
             and any(
                 k in log_text
@@ -1369,6 +1424,13 @@ def inspect_hook_diagnostics(
                 "severity": "error",
                 "title": "IL2CPP 互操作缓存异常或游戏已更新导致启动报错",
                 "detail": "日志检测到 Il2CppInterop/Cpp2IL 报错。点击「一键修复」将自动清理损坏的 interop/cache 缓存，下次启动将重新生成。",
+            })
+        elif "Unable to execute IL2CPP chainloader, no plugins will be loaded" in log_text and not il2cpp_meta_unsupported:
+            issues.append({
+                "code": "il2cpp_chainloader_failed",
+                "severity": "error",
+                "title": "IL2CPP 插件链加载失败（实时翻译插件未运行）",
+                "detail": "BepInEx 日志显示 IL2CPP Chainloader 未能执行、所有插件未加载。请先尝试「一键修复」，或检查游戏目录中的 BepInEx/LogOutput.log。",
             })
 
         if "TextGetterCompatModeHelper" in log_text and "NullReferenceException" in log_text:
