@@ -856,7 +856,7 @@ namespace UL10nForge.FontGuard
             for (int i = 0; i < text.Length; i++)
             {
                 char c = text[i];
-                if ((c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x3000 && c <= 0x303F))
+                if ((c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x3000 && c <= 0x303F) || (c >= 0xFF00 && c <= 0xFFEF))
                 {
                     return c;
                 }

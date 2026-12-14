@@ -99,6 +99,8 @@ def test_static_scanner_filters_keycaps_literals_guids_and_font_noise():
         "F",
         "[E]",
         "[Space]",
+        "[Enter]",
+        "(Return)",
         "WASD",
         "LMB",
         "RMB",
@@ -106,7 +108,6 @@ def test_static_scanner_filters_keycaps_literals_guids_and_font_noise():
         "true",
         "false",
         "null",
-        "None",
         "NaN",
         "550e8400-e29b-41d4-a716-446655440000",
         "#FF00AA",
@@ -125,12 +126,19 @@ def test_static_scanner_filters_keycaps_literals_guids_and_font_noise():
         "Continue",
         "Save Progress",
         "Hello, welcome back!",
+        "Return",
+        "Enter",
+        "Delete",
+        "Home",
+        "End",
+        "Space",
+        "None",
     ):
         assert _looks_like_noise_display(good) is False, f"Should keep valid UI text: {good!r}"
 
 
 def test_il2cpp_raw_utf8_scan_bounds_and_drops_trailing_metadata():
-    """IL2CPP raw display scan must extract primary text without pulling trailing font/material metadata."""
+    """IL2CPP raw display scan must skip leading noise/metadata before counting max_items and keep real display text."""
     def _lp(s: str) -> bytes:
         b = s.encode("utf-8")
         pad = (-len(b)) & 3
@@ -138,8 +146,10 @@ def test_il2cpp_raw_utf8_scan_bounds_and_drops_trailing_metadata():
 
     raw = (
         b"\x00" * 28
-        + _lp("Press E to open the gate")
+        + _lp("UI_Title_01")
+        + _lp("New Text")
         + _lp("LiberationSans SDF Material")
+        + _lp("Press E to open the gate")
         + _lp("TextMeshPro/Mobile/Distance Field")
         + _lp("Extra trailing debug text 1")
         + _lp("Extra trailing debug text 2")
@@ -147,7 +157,7 @@ def test_il2cpp_raw_utf8_scan_bounds_and_drops_trailing_metadata():
     extracted = _scan_length_prefixed_utf8(raw)
     assert extracted[0] == "Press E to open the gate"
     assert len(extracted) <= 2
-    assert not any("LiberationSans" in s or "Distance Field" in s for s in extracted)
+    assert not any("LiberationSans" in s or "Distance Field" in s or "UI_Title_01" in s for s in extracted)
 
 
 # ── Task 2: Application, Deployment & Zero-PowerShell Security Hardening ──
@@ -205,6 +215,16 @@ def test_safe_extract_zip_blocks_symlinks_and_zip_bombs(tmp_path: Path):
         with pytest.raises(ValueError, match="体积超限"):
             _safe_extract_zip(bomb_zip, tmp_path / "dest2")
 
+    # 3. NTFS mixed-case existing directory must NOT trigger false-positive symlink rejection
+    dest3 = tmp_path / "dest3"
+    (dest3 / "bepinex" / "core").mkdir(parents=True)
+    case_zip = tmp_path / "case.zip"
+    with zipfile.ZipFile(case_zip, "w") as zf:
+        zf.writestr("BepInEx/core/ok.txt", "hello")
+    written, _created = _safe_extract_zip(case_zip, dest3)
+    assert "BepInEx/core/ok.txt" in written
+    assert (dest3 / "bepinex" / "core" / "ok.txt").read_text(encoding="utf-8") == "hello"
+
 
 def test_deploy_blocks_overwriting_foreign_proxy_dll_and_loader_mismatch(tmp_path: Path):
     """Deploying BepInEx must NOT silently clobber an unknown non-BepInEx winhttp.dll."""
@@ -223,6 +243,13 @@ def test_deploy_blocks_overwriting_foreign_proxy_dll_and_loader_mismatch(tmp_pat
         deploy_hook(info, app_root=APP_ROOT, project_id="fp1", server_port=18765, loader="bepinex")
     # Original foreign DLL must remain untouched
     assert foreign_dll.read_bytes() == b"FOREIGN_THIRD_PARTY_PROXY_DLL"
+
+    # However, if doorstop_config.ini exists (e.g. broken BepInEx install whose core was wiped by AV),
+    # redeploying BepInEx must be allowed so repair succeeds cleanly.
+    (game_dir / "doorstop_config.ini").write_text("[General]\nenabled=true\n", encoding="utf-8")
+    res = deploy_hook(info, app_root=APP_ROOT, project_id="fp1", server_port=18765, loader="bepinex")
+    assert res.loader == "bepinex"
+    assert (game_dir / "BepInEx" / "core").is_dir()
 
 
 def test_server_blocks_unc_device_paths_extended_ssrf_and_emits_csp(tmp_path: Path):
@@ -262,10 +289,16 @@ def test_is_translatable_protects_keycaps_and_literals_without_blocking_ui():
     """Keycaps and boolean/null literals must be skipped so Enum.Parse/KeyCode interactions never break."""
     from ul10n.core.quality import is_translatable
 
-    for skip in ("E", "F", "X", "[E]", "[Space]", "WASD", "LMB", "RMB", "ESC", "F12", "true", "false", "null", "NaN", "60fps"):
+    for skip in (
+        "E", "F", "X", "[E]", "[Space]", "[Enter]", "(Return)", "Ctrl+C",
+        "WASD", "LMB", "RMB", "ESC", "F12", "true", "false", "null", "NaN", "60fps",
+    ):
         assert is_translatable(skip) is False, f"Should not translate technical/keycap token: {skip!r}"
 
-    for keep in ("Play", "Yes", "No", "On", "Off", "Press E to open", "Save Game", "こんにちは"):
+    for keep in (
+        "Play", "Yes", "No", "On", "Off", "Return", "Enter", "Delete", "Home", "End", "Space", "None",
+        "Press E to open", "Save Game", "こんにちは",
+    ):
         assert is_translatable(keep) is True, f"Should keep valid UI/dialogue text: {keep!r}"
 
 
@@ -288,6 +321,7 @@ def test_rebuilt_csharp_plugins_embed_crash_and_softlock_fixes():
         if "IL2CPP" in name:
             assert b"_loggedIl2CppFontFallbackSkip" in raw
             assert "add_willRenderCanvases".encode("utf-16le") not in raw
+            assert "add_onPreCull".encode("utf-16le") in raw
         if "Mono" in name:
             assert b"v2.0.50727" in raw
             assert b"System.Core" not in raw

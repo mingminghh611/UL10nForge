@@ -97,16 +97,14 @@ _MAX_ZIP_EXTRACT_BYTES = 256 * 1024 * 1024
 def _has_symlink_ancestor(path: Path, stop_root: Path) -> bool:
     """Return True if `path` or any parent up to (not including) `stop_root` is a symlink/junction."""
     cur = path
-    stop = stop_root.resolve()
+    stop_norm = os.path.normcase(str(stop_root.resolve()))
+    is_junc = getattr(os.path, "isjunction", None)
     while True:
-        try:
-            if cur.resolve() == stop:
-                return False
-        except OSError:
-            return True
+        if os.path.normcase(str(cur)) == stop_norm:
+            return False
         if os.path.lexists(cur):
             try:
-                if cur.is_symlink() or (cur.is_dir() and cur.resolve() != cur):
+                if cur.is_symlink() or (callable(is_junc) and is_junc(cur)):
                     return True
             except OSError:
                 return True
@@ -657,6 +655,7 @@ def deploy_hook(
         if (
             (game_dir / "winhttp.dll").is_file()
             and not (game_dir / "BepInEx" / "core").is_dir()
+            and not (game_dir / "doorstop_config.ini").is_file()
             and "winhttp.dll" not in prev_files
         ):
             raise RuntimeError(

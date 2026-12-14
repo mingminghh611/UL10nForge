@@ -79,7 +79,8 @@ _ONLY_SYMBOL_NUM_RE = re.compile(r"^[\s0-9.,:;!?+\-*/=%$€£¥()\[\]{}<>|_~`#@&
 _VERSION_STRING_RE = re.compile(r"^(?:v|ver\.?|build)\s*\d+(?:\.\d+){1,3}[a-z0-9\-]*$", re.I)
 _KEYCAP_OR_TECH_RE = re.compile(
     r"^(?:"
-    r"(?:\[|\()?(?:[A-Za-z]|F(?:1[0-2]|[1-9])|WASD|HJKL|LMB|RMB|MMB|ESC|TAB|SHIFT|CTRL|ALT|SPACE|ENTER|RETURN|BACKSPACE|DEL|INS|PGUP|PGDN)(?:\]|\))?"
+    r"(?:\[|\()(?:[A-Za-z]|F(?:1[0-2]|[1-9])|WASD|HJKL|LMB|RMB|MMB|ESC|TAB|SHIFT|CTRL|ALT|SPACE|ENTER|RETURN|BACKSPACE|DEL|DELETE|INS|INSERT|HOME|END|PGUP|PGDN|(?:Ctrl|Alt|Shift|Cmd)\s*\+\s*[A-Za-z0-9]+)(?:\]|\))"
+    r"|(?:[A-Za-z]|F(?:1[0-2]|[1-9])|WASD|HJKL|LMB|RMB|MMB|ESC|CTRL|ALT|PGUP|PGDN|(?:Ctrl|Alt|Shift|Cmd)\s*\+\s*[A-Za-z0-9]+)"
     r"|true|false|null|nil|nan|undefined|infinity"
     r"|\d+(?:\.\d+)?\s*(?:fps|ms|px|hz|khz|mhz|kb|mb|gb|tb|p|k)"
     r"|\d{3,4}\s*[xX×]\s*\d{3,4}"

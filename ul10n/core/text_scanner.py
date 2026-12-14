@@ -96,14 +96,14 @@ _DEBUG_LOG_RE = re.compile(
 _GUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-f]{3,8}$", re.IGNORECASE)
 _KEYCAP_TOKEN_RE = re.compile(
-    r"^(?:\[|\()?(?:"
-    r"[A-Za-z]|F(?:1[0-2]|[1-9])|WASD|HJKL|LMB|RMB|MMB|ESC|TAB|SHIFT|CTRL|ALT|SPACE|ENTER|RETURN|BACKSPACE|DEL|DELETE|INS|INSERT|HOME|END|PGUP|PGDN|"
-    r"(?:Ctrl|Alt|Shift|Cmd)\s*\+\s*[A-Za-z0-9]+"
-    r")(?:\]|\))?$",
+    r"^(?:"
+    r"(?:\[|\()(?:[A-Za-z]|F(?:1[0-2]|[1-9])|WASD|HJKL|LMB|RMB|MMB|ESC|TAB|SHIFT|CTRL|ALT|SPACE|ENTER|RETURN|BACKSPACE|DEL|DELETE|INS|INSERT|HOME|END|PGUP|PGDN|(?:Ctrl|Alt|Shift|Cmd)\s*\+\s*[A-Za-z0-9]+)(?:\]|\))"
+    r"|(?:[A-Za-z]|F(?:1[0-2]|[1-9])|WASD|HJKL|LMB|RMB|MMB|ESC|CTRL|ALT|PGUP|PGDN|(?:Ctrl|Alt|Shift|Cmd)\s*\+\s*[A-Za-z0-9]+)"
+    r")$",
     re.IGNORECASE,
 )
 _CODE_LITERAL_RE = re.compile(
-    r"^(?:true|false|null|none|nil|nan|undefined|infinity|fps|ms|px|hz|kb|mb|gb|tb|x86|x64|rgb|rgba|hsv|hex)$",
+    r"^(?:true|false|null|nil|nan|undefined|infinity|fps|ms|px|hz|kb|mb|gb|tb|x86|x64|rgb|rgba|hsv|hex)$",
     re.IGNORECASE,
 )
 _FONT_SHADER_RE = re.compile(
@@ -210,8 +210,7 @@ def _scan_length_prefixed_utf8(raw: bytes, *, max_items: int = _MAX_RAW_DISPLAY_
                     if (
                         stripped
                         and any(c.isalpha() for c in stripped)
-                        and not _FONT_SHADER_RE.search(stripped)
-                        and not _DEBUG_LOG_RE.search(stripped)
+                        and not _looks_like_noise_display(stripped)
                     ):
                         out.append(stripped)
                         if len(out) >= max_items:

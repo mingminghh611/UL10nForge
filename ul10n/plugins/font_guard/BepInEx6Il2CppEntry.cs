@@ -16,7 +16,7 @@ namespace UL10nForge.FontGuard
         private static bool _inTick;
         private static DateTime _nextTickUtc = DateTime.MinValue;
         private static MethodInfo _detachTickMi;
-        private static Action _attachedTickManaged;
+        private static Delegate _attachedTickManaged;
         private static object _attachedTickDel;
         // Root sceneLoaded delegates statically so .NET 6 GC never collects the native-to-managed trampoline!
         private static Delegate _sceneLoadedManaged;
@@ -55,10 +55,58 @@ namespace UL10nForge.FontGuard
             _tickStep = 0;
             _nextTickUtc = DateTime.UtcNow.AddSeconds(StartupDelaysSec[0]);
 
-            // ONLY use Application.onBeforeRender (runs cleanly outside CanvasUpdateRegistry.PerformUpdate()).
-            // NEVER attach to Canvas.willRenderCanvases: mutating TMP/UGUI during graphic rebuild throws
-            // InvalidOperationException and freezes UI interactions. If onBeforeRender is absent, SceneManager.sceneLoaded drives passes safely.
-            return TryAttachZeroArgEvent("UnityEngine.Application", "add_onBeforeRender", "remove_onBeforeRender");
+            // Prefer Application.onBeforeRender, falling back to Camera.onPreCull (both run cleanly
+            // outside CanvasUpdateRegistry.PerformUpdate()). NEVER attach to Canvas.willRenderCanvases:
+            // mutating TMP/UGUI during graphic rebuild throws InvalidOperationException and freezes UI interactions.
+            if (TryAttachZeroArgEvent("UnityEngine.Application", "add_onBeforeRender", "remove_onBeforeRender"))
+                return true;
+            return TryAttachOneArgEvent("UnityEngine.Camera", "add_onPreCull", "remove_onPreCull");
+        }
+
+        private bool TryAttachOneArgEvent(string typeName, string addMethod, string removeMethod)
+        {
+            try
+            {
+                Type hostType = FontGuardCore.FindType(typeName);
+                if (hostType == null) return false;
+                MethodInfo addMi = hostType.GetMethod(addMethod, BindingFlags.Public | BindingFlags.Static);
+                if (addMi == null) return false;
+                ParameterInfo[] ps = addMi.GetParameters();
+                if (ps.Length != 1) return false;
+                Type delType = ps[0].ParameterType;
+                MethodInfo invokeMi = delType.GetMethod("Invoke", BindingFlags.Public | BindingFlags.Instance);
+                if (invokeMi == null) return false;
+                ParameterInfo[] invokePs = invokeMi.GetParameters();
+                if (invokePs.Length != 1) return false;
+
+                Type argType = invokePs[0].ParameterType;
+                MethodInfo handler = typeof(FontGuardIl2CppPlugin)
+                    .GetMethod("OnOneArgStartupTick", BindingFlags.NonPublic | BindingFlags.Static)
+                    .MakeGenericMethod(argType);
+                Type actionType = typeof(Action<>).MakeGenericType(argType);
+                Delegate managed = Delegate.CreateDelegate(actionType, handler);
+
+                MethodInfo convertMi = typeof(DelegateSupport)
+                    .GetMethod("ConvertDelegate", BindingFlags.Public | BindingFlags.Static)
+                    .MakeGenericMethod(delType);
+                object il2Del = convertMi.Invoke(null, new object[] { managed });
+                if (il2Del == null) return false;
+
+                addMi.Invoke(null, new object[] { il2Del });
+                _attachedTickManaged = managed;
+                _attachedTickDel = il2Del;
+                _detachTickMi = hostType.GetMethod(removeMethod, BindingFlags.Public | BindingFlags.Static);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void OnOneArgStartupTick<T>(T _unused)
+        {
+            OnStartupTick();
         }
 
         private bool TryAttachZeroArgEvent(string typeName, string addMethod, string removeMethod)
