@@ -880,25 +880,20 @@ class ProjectStore:
             where.append("(original LIKE ? ESCAPE '\\' OR translation LIKE ? ESCAPE '\\')")
             params.extend([like, like])
         clause = (" WHERE " + " AND ".join(where)) if where else ""
-        order = "ORDER BY updated_at DESC, id DESC" if is_live else "ORDER BY id DESC"
+        order = " ORDER BY updated_at DESC, id DESC" if is_live else " ORDER BY id DESC"
+        count_sql = "SELECT COUNT(*) AS c FROM entries" + clause
+        rows_sql = "SELECT * FROM entries" + clause + order + " LIMIT ? OFFSET ?"
         with self._lock:
-            total = int(
-                self.conn.execute(f"SELECT COUNT(*) AS c FROM entries{clause}", params).fetchone()["c"]
-            )
-            rows = self.conn.execute(
-                f"SELECT * FROM entries{clause} {order} LIMIT ? OFFSET ?",
-                params + [limit, offset],
-            ).fetchall()
+            total = int(self.conn.execute(count_sql, params).fetchone()["c"])
+            rows = self.conn.execute(rows_sql, params + [limit, offset]).fetchall()
         return [self._row_to_entry(r) for r in rows], total
 
     def all_entries(self, statuses: tuple[str, ...] | None = None) -> list[Entry]:
         with self._lock:
             if statuses:
                 qs = ",".join("?" for _ in statuses)
-                rows = self.conn.execute(
-                    f"SELECT * FROM entries WHERE status IN ({qs}) ORDER BY id ASC",
-                    statuses,
-                ).fetchall()
+                sql = "SELECT * FROM entries WHERE status IN (" + qs + ") ORDER BY id ASC"
+                rows = self.conn.execute(sql, statuses).fetchall()
             else:
                 rows = self.conn.execute("SELECT * FROM entries ORDER BY id ASC").fetchall()
         return [self._row_to_entry(r) for r in rows]

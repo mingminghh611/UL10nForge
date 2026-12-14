@@ -140,11 +140,9 @@ def _sanitize_base_url(base_url: str) -> str:
 
 
 def _has_socksio() -> bool:
-    try:
-        import socksio  # noqa: F401
-        return True
-    except Exception:
-        return False
+    import importlib.util
+
+    return importlib.util.find_spec("socksio") is not None
 
 
 def _normalize_proxy_url(raw_url: str) -> str:
@@ -170,25 +168,43 @@ def _normalize_proxy_url(raw_url: str) -> str:
     return u
 
 
+_SSL_VERIFY_LOCK = threading.Lock()
+_SSL_VERIFY_CACHE: dict[tuple[str, str], bool | ssl.SSLContext] = {}
+
+
 def _resolve_ssl_verify(is_loopback: bool) -> bool | ssl.SSLContext:
     if is_loopback:
         return False
+    cache_key = (
+        (os.environ.get("SSL_CERT_FILE") or "").strip(),
+        (os.environ.get("REQUESTS_CA_BUNDLE") or "").strip(),
+    )
+    with _SSL_VERIFY_LOCK:
+        cached = _SSL_VERIFY_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     # Ignore broken SSL_CERT_FILE / REQUESTS_CA_BUNDLE env vars on Windows; prefer valid certifi bundle.
-    for env_key in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"):
-        val = (os.environ.get(env_key) or "").strip()
+    ctx: bool | ssl.SSLContext = True
+    resolved = False
+    for val in cache_key:
         if val and os.path.isfile(val):
             try:
-                return ssl.create_default_context(cafile=val)
+                ctx = ssl.create_default_context(cafile=val)
+                resolved = True
+                break
             except Exception:
                 pass
-    try:
-        import certifi
-        ca = certifi.where()
-        if ca and os.path.isfile(ca):
-            return ssl.create_default_context(cafile=ca)
-    except Exception:
-        pass
-    return True
+    if not resolved:
+        try:
+            import certifi
+            ca = certifi.where()
+            if ca and os.path.isfile(ca):
+                ctx = ssl.create_default_context(cafile=ca)
+        except Exception:
+            pass
+    with _SSL_VERIFY_LOCK:
+        _SSL_VERIFY_CACHE[cache_key] = ctx
+    return ctx
 
 
 def _build_proxy_mounts(verify: bool | ssl.SSLContext, limits: httpx.Limits | None) -> dict[str, httpx.BaseTransport]:

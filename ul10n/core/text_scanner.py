@@ -36,9 +36,21 @@ _LOCALIZATION_SCRIPTS = frozenset({
     "LanguageSource",
 })
 
+_MAX_SINGLE_ASSET_BYTES = 128 * 1024 * 1024
+_MAX_TOTAL_ASSET_BYTES = 384 * 1024 * 1024
+_MAX_ASSET_FILES = 120
+_TOTAL_SCAN_TIME_BUDGET_SEC = 10.0
 _MAX_SINGLE_BUNDLE_BYTES = 48 * 1024 * 1024
 _MAX_TOTAL_BUNDLE_BYTES = 192 * 1024 * 1024
 _BUNDLE_SCAN_TIME_BUDGET_SEC = 5.0
+_MAX_RAW_DISPLAY_STRINGS_PER_OBJ = 2
+_UNITY_BUNDLE_MAGICS = (b"UnityFS\x00", b"UnityWeb\x00", b"UnityRaw\x00")
+_CORE_META_NAMES = frozenset({
+    "globalgamemanagers",
+    "globalgamemanagers.assets",
+    "maindata",
+    "resources.assets",
+})
 
 _ASSET_PATTERNS = (
     "globalgamemanagers",
@@ -80,6 +92,26 @@ _DEBUG_LOG_RE = re.compile(
     r"\.(?:cs|dll|exe|png|jpg|jpeg|wav|ogg|mp3|prefab|asset|mat|shader|fbx|ttf|otf|json|xml|txt)$"
     r")",
     re.IGNORECASE,
+)
+_GUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-f]{3,8}$", re.IGNORECASE)
+_KEYCAP_TOKEN_RE = re.compile(
+    r"^(?:\[|\()?(?:"
+    r"[A-Za-z]|F(?:1[0-2]|[1-9])|WASD|HJKL|LMB|RMB|MMB|ESC|TAB|SHIFT|CTRL|ALT|SPACE|ENTER|RETURN|BACKSPACE|DEL|DELETE|INS|INSERT|HOME|END|PGUP|PGDN|"
+    r"(?:Ctrl|Alt|Shift|Cmd)\s*\+\s*[A-Za-z0-9]+"
+    r")(?:\]|\))?$",
+    re.IGNORECASE,
+)
+_CODE_LITERAL_RE = re.compile(
+    r"^(?:true|false|null|none|nil|nan|undefined|infinity|fps|ms|px|hz|kb|mb|gb|tb|x86|x64|rgb|rgba|hsv|hex)$",
+    re.IGNORECASE,
+)
+_FONT_SHADER_RE = re.compile(
+    r"(?:\bSDF\b(?:\s*(?:Material|Atlas|Font|Asset))?$|^TextMeshPro/|^TMP/|^UI/Default$|^Sprites/|^Shader\b|\bFont\s*Asset\b)",
+    re.IGNORECASE,
+)
+_FORMAT_ONLY_RE = re.compile(
+    r"^(?:\s*(?:\{\{[0-9A-Za-z_]+\}\}|\{[0-9A-Za-z_.:,=+-]+\}|%[0-9$.+-]*[lhL]?[sdifuxXceg]|\$\{[A-Za-z0-9_.]+\}|[:/|,\-\[\]()]+)\s*)+$"
 )
 _PLACEHOLDER_DEFAULT_TEXTS = frozenset({
     "New Text",
@@ -162,8 +194,8 @@ def _looks_like_keyboard_gibberish(plain: str) -> bool:
     return False
 
 
-def _scan_length_prefixed_utf8(raw: bytes) -> list[str]:
-    """Extract 4-byte aligned length-prefixed UTF-8 strings from a UI component body."""
+def _scan_length_prefixed_utf8(raw: bytes, *, max_items: int = _MAX_RAW_DISPLAY_STRINGS_PER_OBJ) -> list[str]:
+    """Extract bounded 4-byte aligned length-prefixed UTF-8 display strings from a UI component body."""
     out: list[str] = []
     n = len(raw)
     i = 28  # skip m_GameObject(12) + m_Enabled(4) + m_Script(12)
@@ -175,8 +207,15 @@ def _scan_length_prefixed_utf8(raw: bytes) -> list[str]:
                 text = chunk.decode("utf-8", errors="strict")
                 if not _has_binary_or_surrogate(text):
                     stripped = text.strip()
-                    if stripped and any(c.isalpha() for c in stripped):
+                    if (
+                        stripped
+                        and any(c.isalpha() for c in stripped)
+                        and not _FONT_SHADER_RE.search(stripped)
+                        and not _DEBUG_LOG_RE.search(stripped)
+                    ):
                         out.append(stripped)
+                        if len(out) >= max_items:
+                            break
                     i += 4 + ((ln + 3) & ~3)
                     continue
             except UnicodeDecodeError:
@@ -186,14 +225,29 @@ def _scan_length_prefixed_utf8(raw: bytes) -> list[str]:
 
 
 def _looks_like_noise_display(text: str) -> bool:
-    """Filter non-display identifiers, placeholders, gibberish, and engine noise."""
+    """Filter non-display identifiers, keycaps, literals, placeholders, gibberish, and engine noise."""
     s = text.strip()
     if len(s) < 2 or len(s) > 1500 or _has_binary_or_surrogate(s) or not is_translatable(s):
+        return True
+    if (
+        _GUID_RE.match(s)
+        or _HEX_COLOR_RE.match(s)
+        or _KEYCAP_TOKEN_RE.match(s)
+        or _CODE_LITERAL_RE.match(s)
+        or _FORMAT_ONLY_RE.match(s)
+        or _FONT_SHADER_RE.search(s)
+    ):
         return True
     if _ASSEMBLY_QUALIFIED_RE.search(s) or _UNITY_INTERNAL_RE.search(s) or _DEBUG_LOG_RE.search(s):
         return True
     plain = _HTML_TAG_STRIP_RE.sub(" ", s).strip()
-    if not plain or _looks_like_keyboard_gibberish(plain):
+    if (
+        not plain
+        or _KEYCAP_TOKEN_RE.match(plain)
+        or _CODE_LITERAL_RE.match(plain)
+        or _FORMAT_ONLY_RE.match(plain)
+        or _looks_like_keyboard_gibberish(plain)
+    ):
         return True
     if len(plain) >= 5 and len(set(plain.casefold())) <= 2:
         return True
@@ -384,21 +438,83 @@ def _scan_unitypy_env(
     return env_by_name
 
 
+def _is_safe_regular_file(path: Path, allowed_root: Path) -> bool:
+    """Return True iff `path` is a non-symlink regular file strictly contained within `allowed_root`."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        root = allowed_root.resolve()
+        resolved = path.resolve()
+        return resolved.is_relative_to(root)
+    except OSError:
+        return False
+
+
+def _looks_like_valid_unity_bundle_header(path: Path) -> bool:
+    """Verify standard Unity AssetBundle magic before passing to UnityPy native decompressors."""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(16)
+        return any(head.startswith(magic) for magic in _UNITY_BUNDLE_MAGICS)
+    except OSError:
+        return False
+
+
+def _collect_safe_asset_files(data_dir: Path) -> list[Path]:
+    """Collect bounded, non-symlink Unity asset files strictly inside `data_dir`."""
+    seen: set[Path] = set()
+    cands: list[tuple[int, int, str, Path]] = []
+    for pat in _ASSET_PATTERNS:
+        try:
+            matched = list(data_dir.glob(pat))
+        except OSError:
+            continue
+        for p in matched:
+            if p in seen or p.name.endswith((".resS", ".resource")):
+                continue
+            seen.add(p)
+            if not _is_safe_regular_file(p, data_dir):
+                continue
+            try:
+                sz = p.stat().st_size
+            except OSError:
+                continue
+            if sz <= 0 or sz > _MAX_SINGLE_ASSET_BYTES:
+                continue
+            low = p.name.casefold()
+            prio = 0 if low in _CORE_META_NAMES else (1 if low.startswith("level") else 2)
+            cands.append((prio, sz, low, p))
+
+    cands.sort(key=lambda x: (x[0], x[1], x[2]))
+    chosen: list[Path] = []
+    total_bytes = 0
+    for prio, sz, _low, p in cands:
+        if prio > 0 and total_bytes + sz > _MAX_TOTAL_ASSET_BYTES:
+            continue
+        chosen.append(p)
+        total_bytes += sz
+        if len(chosen) >= _MAX_ASSET_FILES:
+            break
+    return chosen
+
+
 def _collect_safe_addressable_bundles(data_dir: Path) -> list[Path]:
-    """Collect bounded `.bundle` files under `StreamingAssets/aa` (strictly skipping huge media packs)."""
+    """Collect bounded, header-verified `.bundle` files under `StreamingAssets/aa` (skipping symlinks & encrypted packs)."""
     aa_dir = data_dir / "StreamingAssets" / "aa"
-    if not aa_dir.is_dir():
+    if not aa_dir.is_dir() or aa_dir.is_symlink():
         return []
     cands: list[tuple[int, int, Path]] = []
     try:
         for p in aa_dir.rglob("*.bundle"):
-            if not p.is_file():
+            if not _is_safe_regular_file(p, data_dir):
                 continue
             try:
                 sz = p.stat().st_size
             except OSError:
                 continue
             if sz <= 0 or sz > _MAX_SINGLE_BUNDLE_BYTES:
+                continue
+            if not _looks_like_valid_unity_bundle_header(p):
                 continue
             low = p.name.casefold()
             # Prioritize localization / UI / scene / prefab bundles ahead of generic asset packs
@@ -461,54 +577,101 @@ def scan_unity_static_texts_detailed(
     from contextlib import ExitStack
     from fsspec.implementations.local import LocalFileSystem
 
+    data_root = data_dir.resolve()
+
     class ScanFiles(LocalFileSystem):
         # UnityPy readers can remain in object cycles long after the scan.
         cachable = False
 
-        def __init__(self, handles):
+        def __init__(self, handles, allowed_root: Path):
             super().__init__()
             self.handles = handles
+            self.allowed_root = allowed_root
 
         def open(self, path, mode="rb", **kwargs):
             if mode != "rb":
                 raise ValueError("扫描仅允许只读打开")
+            target = Path(path)
+            if target.is_symlink() or not target.resolve().is_relative_to(self.allowed_root):
+                raise ValueError("扫描拒绝访问游戏数据目录之外或符号链接路径")
             return self.handles.enter_context(super().open(path, mode, **kwargs))
 
-    files: list[Path] = []
-    for pat in _ASSET_PATTERNS:
-        files.extend(
-            p for p in data_dir.glob(pat)
-            if p.is_file() and not p.name.endswith((".resS", ".resource"))
-        )
+    files = _collect_safe_asset_files(data_root)
+    core_files = [f for f in files if f.name.casefold() in _CORE_META_NAMES]
+    extra_files = [f for f in files if f.name.casefold() not in _CORE_META_NAMES]
+    scan_deadline = time.monotonic() + _TOTAL_SCAN_TIME_BUDGET_SEC
 
-    with ExitStack() as handles:
+    with ExitStack() as core_handles:
         base_env_map: dict[str, object] = {}
-        if files:
+        if core_files:
             try:
-                env = UnityPy.load(*[str(f) for f in sorted(set(files))], fs=ScanFiles(handles))
+                env = UnityPy.load(
+                    *[str(f) for f in core_files],
+                    fs=ScanFiles(core_handles, data_root),
+                )
                 base_env_map = _scan_unitypy_env(env, add_fn=_add, max_entries=max_entries, report=report)
             except Exception:
                 pass
 
-        # Safe, strictly bounded read-only pass over Addressables `.bundle` archives (UI & Localization tables only)
-        # Pass `base_env_map` so MonoScript references pointing back to globalgamemanagers/resources resolve cleanly!
-        if len(report.texts) < max_entries:
-            bundles = _collect_safe_addressable_bundles(data_dir)
-            deadline = time.monotonic() + _BUNDLE_SCAN_TIME_BUDGET_SEC
-            for bpath in bundles:
-                if len(report.texts) >= max_entries or time.monotonic() >= deadline:
-                    break
+        # Scan scene & sharedassets files in bounded batches so handles and memory release immediately
+        batch_size = 12
+        for start in range(0, len(extra_files), batch_size):
+            if len(report.texts) >= max_entries or time.monotonic() >= scan_deadline:
+                if len(report.texts) < max_entries:
+                    report.truncated = True
+                break
+            chunk = extra_files[start : start + batch_size]
+            with ExitStack() as chunk_handles:
                 try:
-                    b_env = UnityPy.load(str(bpath), fs=ScanFiles(handles))
+                    c_env = UnityPy.load(
+                        *[str(f) for f in chunk],
+                        fs=ScanFiles(chunk_handles, data_root),
+                    )
                     _scan_unitypy_env(
-                        b_env,
+                        c_env,
                         add_fn=_add,
                         max_entries=max_entries,
                         report=report,
                         shared_env_by_name=base_env_map,
                     )
                 except Exception:
-                    continue
+                    # Fallback per-file if one file in batch is corrupt so valid siblings still scan
+                    for single in chunk:
+                        if len(report.texts) >= max_entries or time.monotonic() >= scan_deadline:
+                            break
+                        with ExitStack() as single_handles:
+                            try:
+                                s_env = UnityPy.load(str(single), fs=ScanFiles(single_handles, data_root))
+                                _scan_unitypy_env(
+                                    s_env,
+                                    add_fn=_add,
+                                    max_entries=max_entries,
+                                    report=report,
+                                    shared_env_by_name=base_env_map,
+                                )
+                            except Exception:
+                                continue
+
+        # Safe, strictly bounded read-only pass over Addressables `.bundle` archives (UI & Localization tables only)
+        # Pass `base_env_map` so MonoScript references pointing back to globalgamemanagers/resources resolve cleanly!
+        if len(report.texts) < max_entries and time.monotonic() < scan_deadline:
+            bundles = _collect_safe_addressable_bundles(data_root)
+            bundle_deadline = min(scan_deadline, time.monotonic() + _BUNDLE_SCAN_TIME_BUDGET_SEC)
+            for bpath in bundles:
+                if len(report.texts) >= max_entries or time.monotonic() >= bundle_deadline:
+                    break
+                with ExitStack() as b_handles:
+                    try:
+                        b_env = UnityPy.load(str(bpath), fs=ScanFiles(b_handles, data_root))
+                        _scan_unitypy_env(
+                            b_env,
+                            add_fn=_add,
+                            max_entries=max_entries,
+                            report=report,
+                            shared_env_by_name=base_env_map,
+                        )
+                    except Exception:
+                        continue
     return report
 
 
