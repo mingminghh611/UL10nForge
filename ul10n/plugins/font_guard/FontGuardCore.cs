@@ -103,6 +103,9 @@ namespace UL10nForge.FontGuard
         private static bool _loggedTmpDiagWarn;
         private static bool _xuatFontPatchAttempted;
         private static bool _xuatFontPatchInstalled;
+#if NET6_0
+        private static bool _loggedIl2CppFontFallbackSkip;
+#endif
         private static int _patchedUnityFontsLoggedCount;
         private static FontGuardConfig _config;
         private static Action<string> _logInfo;
@@ -287,7 +290,20 @@ namespace UL10nForge.FontGuard
             catch
             {
             }
+#if NET6_0
+            // On IL2CPP, falling through to XUnity's FontHelper.GetTextFont(int) invokes stripped
+            // Font.CreateDynamicFontFromOSFont(string, int), throwing Il2CppInterop unstripping exceptions
+            // on every UGUI Text update. Return null safely instead of crashing the game!
+            __result = null;
+            if (!_loggedIl2CppFontFallbackSkip)
+            {
+                _loggedIl2CppFontFallbackSkip = true;
+                SafeWarn("IL2CPP OS font creation returned null; suppressed fallback to stripped CreateDynamicFontFromOSFont(string, int).");
+            }
+            return false;
+#else
             return true;
+#endif
         }
 
         private static string UnwrapEx(Exception ex)
@@ -702,6 +718,21 @@ namespace UL10nForge.FontGuard
                 if (uObj != null)
                 {
                     MethodInfo[] methods = uObj.GetMethods(BindingFlags.Public | BindingFlags.Static);
+                    // Unity 6 (6000.x) preferred API: Object.FindObjectsByType(Type, FindObjectsSortMode)
+                    for (int i = 0; i < methods.Length; i++)
+                    {
+                        MethodInfo m = methods[i];
+                        if (m.Name != "FindObjectsByType" || m.IsGenericMethod) continue;
+                        ParameterInfo[] ps = m.GetParameters();
+                        if (ps.Length == 2 && ps[1].ParameterType.IsEnum)
+                        {
+                            object typeArg = ToUnityTypeArg(targetType, ps[0].ParameterType);
+                            object sortMode = CoerceValue(0, ps[1].ParameterType); // FindObjectsSortMode.None == 0
+                            object raw = m.Invoke(null, new object[] { typeArg, sortMode });
+                            return SnapshotList(raw);
+                        }
+                    }
+                    // Classic Unity 5.x - 2022.x API: Object.FindObjectsOfType(Type)
                     for (int i = 0; i < methods.Length; i++)
                     {
                         MethodInfo m = methods[i];
@@ -712,6 +743,19 @@ namespace UL10nForge.FontGuard
                         object raw = m.Invoke(null, new object[] { typeArg });
                         return SnapshotList(raw);
                     }
+                    // Stripped fallback: Object.FindObjectsOfType(Type, bool includeInactive)
+                    for (int i = 0; i < methods.Length; i++)
+                    {
+                        MethodInfo m = methods[i];
+                        if (m.Name != "FindObjectsOfType" || m.IsGenericMethod) continue;
+                        ParameterInfo[] ps = m.GetParameters();
+                        if (ps.Length == 2 && ps[1].ParameterType == typeof(bool))
+                        {
+                            object typeArg = ToUnityTypeArg(targetType, ps[0].ParameterType);
+                            object raw = m.Invoke(null, new object[] { typeArg, false });
+                            return SnapshotList(raw);
+                        }
+                    }
                 }
             }
             catch
@@ -720,13 +764,55 @@ namespace UL10nForge.FontGuard
             return empty;
         }
 
+        private static bool IsOwnedByInputField(object component)
+        {
+            if (IsUnityNull(component)) return false;
+            try
+            {
+                Type compType = component.GetType();
+                MethodInfo getParent = null;
+                MethodInfo[] ms = compType.GetMethods(BindingFlags.Public | BindingFlags.Instance);
+                for (int i = 0; i < ms.Length; i++)
+                {
+                    MethodInfo m = ms[i];
+                    if (m.Name == "GetComponentInParent" && !m.IsGenericMethod && m.GetParameters().Length == 1)
+                    {
+                        Type p0 = m.GetParameters()[0].ParameterType;
+                        if (p0 == typeof(Type) || p0.Name == "Type")
+                        {
+                            getParent = m;
+                            break;
+                        }
+                    }
+                }
+                if (getParent == null) return false;
+                Type paramType = getParent.GetParameters()[0].ParameterType;
+                Type uguiInput = FindType("UnityEngine.UI.InputField");
+                if (uguiInput != null)
+                {
+                    object parentInput = getParent.Invoke(component, new object[] { ToUnityTypeArg(uguiInput, paramType) });
+                    if (!IsUnityNull(parentInput)) return true;
+                }
+                Type tmpInput = FindType("TMPro.TMP_InputField");
+                if (tmpInput != null)
+                {
+                    object parentTmpInput = getParent.Invoke(component, new object[] { ToUnityTypeArg(tmpInput, paramType) });
+                    if (!IsUnityNull(parentTmpInput)) return true;
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
         private static char FindFirstCjkChar(string text)
         {
             if (string.IsNullOrEmpty(text)) return '\0';
             for (int i = 0; i < text.Length; i++)
             {
                 char c = text[i];
-                if ((c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x3000 && c <= 0x303F))
+                if ((c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x3000 && c <= 0x303F) || (c >= 0xFF00 && c <= 0xFFEF))
                 {
                     return c;
                 }
@@ -1692,14 +1778,32 @@ namespace UL10nForge.FontGuard
             return null;
         }
 
+        private static void UnloadAssetBundleSafe(Type abType, object bundle, bool unloadAllLoadedObjects)
+        {
+            if (abType == null || IsUnityNull(bundle)) return;
+            try
+            {
+                MethodInfo unloadMi = abType.GetMethod("Unload", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(bool) }, null);
+                if (unloadMi != null)
+                {
+                    unloadMi.Invoke(bundle, new object[] { unloadAllLoadedObjects });
+                }
+            }
+            catch
+            {
+            }
+        }
+
         private static object LoadTmpFontFromAssetBundle(Type tmpFontType, string bundlePath, object liveShader)
         {
             if (tmpFontType == null || string.IsNullOrEmpty(bundlePath) || !File.Exists(bundlePath)) return null;
+            Type abType = null;
+            object bundle = null;
             try
             {
-                Type abType = FindType("UnityEngine.AssetBundle");
+                abType = FindType("UnityEngine.AssetBundle");
                 if (abType == null) return null;
-                object bundle = LoadAssetBundleSafe(abType, bundlePath);
+                bundle = LoadAssetBundleSafe(abType, bundlePath);
                 if (IsUnityNull(bundle)) return null;
 
                 object loadedArr = null;
@@ -1731,9 +1835,11 @@ namespace UL10nForge.FontGuard
                         return f;
                     }
                 }
+                UnloadAssetBundleSafe(abType, bundle, true);
             }
             catch (Exception ex)
             {
+                UnloadAssetBundleSafe(abType, bundle, true);
                 SafeWarn("Layer 3 AssetBundle direct load skipped: " + UnwrapEx(ex));
             }
             return null;
@@ -1846,8 +1952,24 @@ namespace UL10nForge.FontGuard
             }
             if (loadRaw == null) return null;
             loadRaw.Invoke(tex, new object[] { ConvertArrayArg(pixels, loadRaw.GetParameters()[0].ParameterType) });
-            MethodInfo applyMi = texType.GetMethod("Apply", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(bool), typeof(bool) }, null);
-            if (applyMi != null) applyMi.Invoke(tex, new object[] { false, true });
+            MethodInfo applyMi2 = texType.GetMethod("Apply", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(bool), typeof(bool) }, null);
+            if (applyMi2 != null)
+            {
+                applyMi2.Invoke(tex, new object[] { false, true });
+            }
+            else
+            {
+                MethodInfo applyMi1 = texType.GetMethod("Apply", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(bool) }, null);
+                if (applyMi1 != null)
+                {
+                    applyMi1.Invoke(tex, new object[] { false });
+                }
+                else
+                {
+                    MethodInfo applyMi0 = texType.GetMethod("Apply", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                    if (applyMi0 != null) applyMi0.Invoke(tex, null);
+                }
+            }
 
             ConstructorInfo matCtor = matType.GetConstructor(new Type[] { shaderType });
             if (matCtor == null) return null;
@@ -2166,6 +2288,12 @@ namespace UL10nForge.FontGuard
                     if (IsUnityNull(t)) continue;
                     try
                     {
+                        object activeObj = GetPropOrField(t, tmpTextType, "isActiveAndEnabled");
+                        if (activeObj is bool && !(bool)activeObj) continue;
+                        if (IsUnityNull(GetPropOrField(t, tmpTextType, "font"))) continue;
+                        string curTxt = GetPropOrField(t, tmpTextType, "text") as string;
+                        if (FindFirstCjkChar(curTxt) == '\0') continue;
+                        if (IsOwnedByInputField(t)) continue;
                         if (fmu2 != null) fmu2.Invoke(t, new object[] { false, true });
                         else if (fmu1 != null) fmu1.Invoke(t, new object[] { false });
                         else if (fmu0 != null) fmu0.Invoke(t, null);
@@ -2673,6 +2801,7 @@ namespace UL10nForge.FontGuard
                 {
                     object ut = texts[i];
                     if (IsUnityNull(ut)) continue;
+                    if (IsOwnedByInputField(ut)) continue;
                     string txt = GetPropOrField(ut, uiTextType, "text") as string;
                     char cjk = FindFirstCjkChar(txt);
                     if (cjk == '\0') continue;

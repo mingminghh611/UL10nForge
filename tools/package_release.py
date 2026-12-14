@@ -15,18 +15,19 @@ SEVEN = Path(r"C:\Program Files\7-Zip\7z.exe")
 VERSION = "1.0.7"
 NAME = f"UL10nForge-v{VERSION}"
 NOTES = f"docs/RELEASE_NOTES_v{VERSION}.md"
-EXCLUDE = {"__pycache__", ".pytest_cache", ".git", ".serena", ".removed"}
+EXCLUDE = {"__pycache__", ".pytest_cache", ".git", ".serena", ".removed", "superpowers"}
 MODELS = {"Hy-MT3-1.8B-Q8_0.gguf", "Qwen3.5-4B-Q4_K_M.gguf"}
-UPDATE = """UL10nForge 1.0.7 修订版 2
+UPDATE = """UL10nForge v1.0.7 更新说明
 
-已安装旧版：退出游戏和后台，将 UpdatePatch.zip 解压到启动脚本所在目录，覆盖同名文件。
-首次安装：只用在线接口选 Core.zip，离线使用请将 Full.7z 的 3 卷放在一起，解压 .001。
-双击 启动UL10nForge.bat。在工作台重新启动游戏，刷新插件配置。
+已安装旧版：退出游戏和后台，将 UpdatePatch.zip 解压到启动脚本所在目录，覆盖同名文件（保留模型与运行环境）。
+首次安装：仅在线接口选 Core.zip；离线完整版请将 Full.7z.001 至 .003（共 3 卷）放在同一目录，用 7-Zip 解压 .001。
+双击 启动UL10nForge.bat，并在工作台重新启动游戏以刷新插件配置。
 
-修复选择游戏目录无响应、实时对白混入前文、保存时点击操作丢失、工程包导入丢失手改状态。
-工作台可快速校对，Ctrl+S 保存。游戏语境支持长篇英文介绍。设置中可增删并分别选择本地 GGUF 模型。
-旧版串译请先导出工程，再点击“整理串译”。查看数量后确认。重新启动游戏加载词典。
-详细说明见 docs/RELEASE_NOTES_v1.0.7.md。
+核心更新：
+1. 安全加固：静态扫描严格只读/限速/防损坏包与防词库污染，移除运行时 PowerShell，新增 UNC/SSRF/CSP 与第三方代理 DLL 冲突保护。
+2. 兼容性修复：解决部分 IL2CPP/Mono 游戏启动报错、黑屏、输入框与交互无响应问题；增强 Unity 6 / 团结引擎 / 旧版 Unity 检测及 8 项故障诊断与一键修复。
+3. 体验升级：修复选择游戏目录无响应与旧版对白串译，支持工作台快速改译、整理串译、多段语境与本地 GGUF 模型库；新增 ModelScope 国内模型下载链接。
+完整说明见 docs/RELEASE_NOTES_v1.0.7.md。
 """
 
 

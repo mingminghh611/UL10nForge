@@ -16,7 +16,7 @@ namespace UL10nForge.FontGuard
         private static bool _inTick;
         private static DateTime _nextTickUtc = DateTime.MinValue;
         private static MethodInfo _detachTickMi;
-        private static Action _attachedTickManaged;
+        private static Delegate _attachedTickManaged;
         private static object _attachedTickDel;
         // Root sceneLoaded delegates statically so .NET 6 GC never collects the native-to-managed trampoline!
         private static Delegate _sceneLoadedManaged;
@@ -39,13 +39,10 @@ namespace UL10nForge.FontGuard
                 {
                     FontGuardCore.InstallXUnityFontPatch();
                 }
-                // Hook scene loads & deferred main-thread startup ticks (never lock out during early Load()!)
+                // Hook scene loads & deferred main-thread startup ticks.
+                // NEVER run synchronous scene/TMP/font mutations inside Load() before Unity finishes early init!
                 HookSceneLoaded();
-                if (!HookDeferredStartupTick())
-                {
-                    // Fallback if neither Canvas.willRenderCanvases nor Application.onBeforeRender is present
-                    FontGuardCore.RunGuardPass(true);
-                }
+                HookDeferredStartupTick();
             }
             catch (Exception ex)
             {
@@ -58,9 +55,8 @@ namespace UL10nForge.FontGuard
             _tickStep = 0;
             _nextTickUtc = DateTime.UtcNow.AddSeconds(StartupDelaysSec[0]);
 
-            // Try Canvas.willRenderCanvases FIRST (safe UI pre-layout hook, matching v1.0.6 stability).
-            // Running AssetBundle/Texture/Font creation inside Application.onBeforeRender can cause
-            // black screens or SRP/URP/HDRP render-pass errors on IL2CPP games; keep it as fallback only.
+            // Try Canvas.willRenderCanvases FIRST (safe UI pre-layout hook, avoids SRP/URP/HDRP black screens).
+            // Fall back to Application.onBeforeRender and then Camera.onPreCull if earlier events are stripped.
             if (TryAttachZeroArgEvent("UnityEngine.Canvas", "add_willRenderCanvases", "remove_willRenderCanvases"))
             {
                 return true;
@@ -69,7 +65,53 @@ namespace UL10nForge.FontGuard
             {
                 return true;
             }
-            return false;
+            return TryAttachOneArgEvent("UnityEngine.Camera", "add_onPreCull", "remove_onPreCull");
+        }
+
+        private bool TryAttachOneArgEvent(string typeName, string addMethod, string removeMethod)
+        {
+            try
+            {
+                Type hostType = FontGuardCore.FindType(typeName);
+                if (hostType == null) return false;
+                MethodInfo addMi = hostType.GetMethod(addMethod, BindingFlags.Public | BindingFlags.Static);
+                if (addMi == null) return false;
+                ParameterInfo[] ps = addMi.GetParameters();
+                if (ps.Length != 1) return false;
+                Type delType = ps[0].ParameterType;
+                MethodInfo invokeMi = delType.GetMethod("Invoke", BindingFlags.Public | BindingFlags.Instance);
+                if (invokeMi == null) return false;
+                ParameterInfo[] invokePs = invokeMi.GetParameters();
+                if (invokePs.Length != 1) return false;
+
+                Type argType = invokePs[0].ParameterType;
+                MethodInfo handler = typeof(FontGuardIl2CppPlugin)
+                    .GetMethod("OnOneArgStartupTick", BindingFlags.NonPublic | BindingFlags.Static)
+                    .MakeGenericMethod(argType);
+                Type actionType = typeof(Action<>).MakeGenericType(argType);
+                Delegate managed = Delegate.CreateDelegate(actionType, handler);
+
+                MethodInfo convertMi = typeof(DelegateSupport)
+                    .GetMethod("ConvertDelegate", BindingFlags.Public | BindingFlags.Static)
+                    .MakeGenericMethod(delType);
+                object il2Del = convertMi.Invoke(null, new object[] { managed });
+                if (il2Del == null) return false;
+
+                addMi.Invoke(null, new object[] { il2Del });
+                _attachedTickManaged = managed;
+                _attachedTickDel = il2Del;
+                _detachTickMi = hostType.GetMethod(removeMethod, BindingFlags.Public | BindingFlags.Static);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void OnOneArgStartupTick<T>(T _unused)
+        {
+            OnStartupTick();
         }
 
         private bool TryAttachZeroArgEvent(string typeName, string addMethod, string removeMethod)
@@ -178,7 +220,13 @@ namespace UL10nForge.FontGuard
 
         private static void OnSceneLoadedGeneric<TScene, TMode>(TScene scene, TMode mode)
         {
-            FontGuardCore.RunSceneLoadedPass(FontGuardCore.IsAdditiveLoadMode(mode));
+            try
+            {
+                FontGuardCore.RunSceneLoadedPass(FontGuardCore.IsAdditiveLoadMode(mode));
+            }
+            catch
+            {
+            }
         }
     }
 }

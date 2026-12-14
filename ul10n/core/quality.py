@@ -77,6 +77,16 @@ _INLINE_SELF_TAG_RE = re.compile(
 )
 _ONLY_SYMBOL_NUM_RE = re.compile(r"^[\s0-9.,:;!?+\-*/=%$€£¥()\[\]{}<>|_~`#@&^'\"\\/]+$")
 _VERSION_STRING_RE = re.compile(r"^(?:v|ver\.?|build)\s*\d+(?:\.\d+){1,3}[a-z0-9\-]*$", re.I)
+_KEYCAP_OR_TECH_RE = re.compile(
+    r"^(?:"
+    r"(?:\[|\()(?:[A-Za-z]|F(?:1[0-2]|[1-9])|WASD|HJKL|LMB|RMB|MMB|ESC|TAB|SHIFT|CTRL|ALT|SPACE|ENTER|RETURN|BACKSPACE|DEL|DELETE|INS|INSERT|HOME|END|PGUP|PGDN|(?:Ctrl|Alt|Shift|Cmd)\s*\+\s*[A-Za-z0-9]+)(?:\]|\))"
+    r"|(?:[A-Za-z]|F(?:1[0-2]|[1-9])|WASD|HJKL|LMB|RMB|MMB|ESC|CTRL|ALT|PGUP|PGDN|(?:Ctrl|Alt|Shift|Cmd)\s*\+\s*[A-Za-z0-9]+)"
+    r"|true|false|null|nil|nan|undefined|infinity"
+    r"|\d+(?:\.\d+)?\s*(?:fps|ms|px|hz|khz|mhz|kb|mb|gb|tb|p|k)"
+    r"|\d{3,4}\s*[xX×]\s*\d{3,4}"
+    r")$",
+    re.IGNORECASE,
+)
 
 # Numbers (supports multi-comma thousands like 1,000,000, European 200.000, and 万/亿 multipliers)
 _NUM_RE = re.compile(r"(?<![A-Za-z0-9])(\d{1,3}(?:,\d{3})+|\d+(?:[.,]\d+)?)\s*(万|亿|million|billion|k|K)?")
@@ -232,12 +242,19 @@ def has_extra_paragraph(original: str, translation: str) -> bool:
 
 
 def is_translatable(text: str) -> bool:
-    """Return False for empty strings, pure numbers/punctuation, version tags, or already-Chinese text."""
+    """Return False for empty strings, pure numbers/punctuation, keycaps, code literals, version tags, or already-Chinese text."""
     s = (text or "").strip()
     if not s:
         return False
-    visible = _PLACEHOLDER_RE.sub("", _RICHTEXT_TAG_RE.sub("", s)).strip()
-    if not visible or _ONLY_SYMBOL_NUM_RE.match(visible) or _VERSION_STRING_RE.match(s):
+    if _ONLY_SYMBOL_NUM_RE.match(s) or _VERSION_STRING_RE.match(s) or _KEYCAP_OR_TECH_RE.match(s):
+        return False
+    plain_no_tags = _RICHTEXT_TAG_RE.sub("", s).strip()
+    visible = _PLACEHOLDER_RE.sub("", plain_no_tags).strip()
+    if (
+        not visible
+        or _ONLY_SYMBOL_NUM_RE.match(visible)
+        or (plain_no_tags and _KEYCAP_OR_TECH_RE.match(plain_no_tags))
+    ):
         return False
     # Japanese (Hiragana/Katakana) and Korean (Hangul) are always translatable even with Kanji
     if _JP_KR_RE.search(s):

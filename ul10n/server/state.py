@@ -7,7 +7,6 @@ import json
 import logging
 import re
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
@@ -47,7 +46,6 @@ from ul10n.core.models import (
 from ul10n.core.quality import (
     ExclusionMatcher,
     GlossaryMatcher,
-    detect_source_language,
 )
 from ul10n.core.text_scanner import scan_unity_static_texts_detailed
 from ul10n.core.xuat_codec import (
@@ -373,6 +371,7 @@ class AppServices:
     def get_project_diagnostics(self, project: GameProject) -> dict[str, Any]:
         """Run read-only engine, path-encoding, and BepInEx/MelonLoader log health diagnostics."""
         info = detect_game(project.game_dir)
+        cfg = self.settings()
         diag = inspect_hook_diagnostics(
             project.game_dir,
             loader=project.loader,
@@ -380,6 +379,9 @@ class AppServices:
             engine_hint=info.engine_hint,
             runtime_type=info.runtime_type,
             executable=info.executable,
+            arch=info.arch,
+            expected_server_port=cfg.server_port,
+            hook_deployed=project.hook_deployed,
         )
         diag["is_unity"] = info.is_unity
         diag["engine_hint"] = info.engine_hint

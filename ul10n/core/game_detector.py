@@ -14,14 +14,27 @@ from pathlib import Path
 
 from ul10n.core.models import GameInfo
 
-_UNITY_VER_RE = re.compile(rb"(?:^|[^\d.])((?:20\d{2}|6000|[45])\.\d+\.\d+[abfpct]\d+(?:c\d+)?)(?![A-Za-z0-9])")
-_UNITY_VER_UTF16_RE = re.compile(r"((?:20\d{2}|6000|[45])\.\d+\.\d+[abfpct]\d+(?:c\d+)?)")
+_UNITY_VER_RE = re.compile(rb"(?:^|[^\d.])((?:20\d{2}|600\d|[45])\.\d+\.\d+[abfpct]\d+(?:[ct]\d+)?)(?![A-Za-z0-9])")
+_UNITY_VER_UTF16_RE = re.compile(r"((?:20\d{2}|600\d|[45])\.\d+\.\d+[abfpct]\d+(?:[ct]\d+)?)")
 _IGNORE_EXES = frozenset({
+    "unitycrashhandler.exe",
     "unitycrashhandler64.exe",
     "unitycrashhandler32.exe",
     "unins000.exe",
     "uninstall.exe",
+    "crashreport.exe",
+    "crashreporter.exe",
     "crashreportclient.exe",
+    "zfgamebrowser.exe",
+    "bssndrpt.exe",
+    "bssndrpt64.exe",
+    "bugsplathd.exe",
+    "bugsplathd64.exe",
+    "vcredist_x64.exe",
+    "vcredist_x86.exe",
+    "vc_redist.x64.exe",
+    "vc_redist.x86.exe",
+    "dxsetup.exe",
 })
 
 
@@ -42,12 +55,37 @@ def detect_pe_arch(exe_path: Path) -> str:
                 return "x86"
             if machine == 0x8664:
                 return "x64"
+            if machine == 0xAA64:
+                return "arm64"
     except OSError:
         pass
     return "x64"
 
 
-def _probe_unity_version(game_dir: Path, data_dir: Path | None) -> str:
+def _probe_tail_version(bin_path: Path) -> str:
+    """Scan binary tail (.rsrc VS_VERSION_INFO) for ASCII or UTF-16LE Unity version string."""
+    if not bin_path.is_file():
+        return ""
+    try:
+        size = bin_path.stat().st_size
+        with bin_path.open("rb") as f:
+            tail_sz = min(size, 512 * 1024)
+            seek_pos = max(0, (size - tail_sz) & ~1)
+            f.seek(seek_pos)
+            tail = f.read()
+        m = _UNITY_VER_RE.search(tail)
+        if m:
+            return m.group(1).decode("ascii", errors="ignore")
+        for aligned in (tail, tail[1:]):
+            m16 = _UNITY_VER_UTF16_RE.search(aligned.decode("utf-16le", errors="ignore"))
+            if m16:
+                return m16.group(1)
+    except OSError:
+        pass
+    return ""
+
+
+def _probe_unity_version(game_dir: Path, data_dir: Path | None, exe: Path | None = None) -> str:
     candidates: list[Path] = []
     if data_dir:
         candidates.extend([
@@ -71,24 +109,12 @@ def _probe_unity_version(game_dir: Path, data_dir: Path | None) -> str:
         except OSError:
             continue
 
-    # Fallback: UnityPlayer.dll stores VS_VERSION_INFO (UTF-16LE FileVersion) near the tail (.rsrc)
-    if player_dll.is_file():
-        try:
-            size = player_dll.stat().st_size
-            with player_dll.open("rb") as f:
-                tail_sz = min(size, 512 * 1024)
-                seek_pos = max(0, (size - tail_sz) & ~1)
-                f.seek(seek_pos)
-                tail = f.read()
-            m = _UNITY_VER_RE.search(tail)
-            if m:
-                return m.group(1).decode("ascii", errors="ignore")
-            for aligned in (tail, tail[1:]):
-                m16 = _UNITY_VER_UTF16_RE.search(aligned.decode("utf-16le", errors="ignore"))
-                if m16:
-                    return m16.group(1)
-        except OSError:
-            pass
+    # Fallback: UnityPlayer.dll (Unity 2018+) or monolithic game .exe (Unity 4.x/5.x/2017.x) tail VS_VERSION_INFO
+    for tail_bin in (player_dll, exe):
+        if tail_bin is not None:
+            ver = _probe_tail_version(tail_bin)
+            if ver:
+                return ver
     return ""
 
 
@@ -100,10 +126,14 @@ def _is_valid_unity_data_dir(d: Path) -> bool:
 
 
 def _find_unity_layout(game_dir: Path) -> tuple[Path | None, Path | None]:
-    """Locate (executable, *_Data) inside game_dir, preferring verified Unity data folders."""
+    """Locate (executable, *_Data) inside game_dir, preferring verified Unity data folders with matching exe."""
     data_dirs = sorted(
         (p for p in game_dir.iterdir() if p.is_dir() and p.name.endswith("_Data")),
-        key=lambda p: (0 if _is_valid_unity_data_dir(p) else 1, p.name.casefold()),
+        key=lambda p: (
+            0 if _is_valid_unity_data_dir(p) else 1,
+            0 if (game_dir / f"{p.name[:-5]}.exe").is_file() else 1,
+            p.name.casefold(),
+        ),
     )
     if data_dirs:
         data_dir = data_dirs[0]
@@ -168,10 +198,15 @@ _PROTECTION_PATTERNS = (
     ("beclient", "BattlEye"),
     ("gameguard", "nProtect GameGuard"),
     ("nprotect", "nProtect"),
+    ("xigncode", "XIGNCODE3"),
+    ("wellbia", "XIGNCODE3"),
     ("ace-base", "ACE 反作弊"),
     ("mhyprot", "反作弊保护"),
+    ("hoyokprotect", "反作弊保护"),
+    ("neacsafe", "NEAC 反作弊"),
     ("vgk", "Vanguard"),
     ("denuvo", "Denuvo"),
+    ("anticheat", "反作弊模块"),
 )
 
 
@@ -181,7 +216,26 @@ def detect_protection_markers(root: Path) -> str:
         entries = list(root.iterdir())
     except OSError:
         return ""
+    candidates: list[Path] = list(entries)
     for p in entries:
+        if not p.is_dir() or p.is_symlink():
+            continue
+        low_dir = p.name.casefold()
+        if low_dir in _SKIP_SEARCH_DIRS:
+            continue
+        try:
+            if p.name.endswith("_Data"):
+                plug_dir = p / "Plugins"
+                if plug_dir.is_dir() and not plug_dir.is_symlink():
+                    candidates.extend(plug_dir.iterdir())
+                    for sub in plug_dir.iterdir():
+                        if sub.is_dir() and not sub.is_symlink():
+                            candidates.extend(sub.iterdir())
+            else:
+                candidates.extend(p.iterdir())
+        except OSError:
+            continue
+    for p in candidates:
         low = p.name.casefold()
         for pat, label in _PROTECTION_PATTERNS:
             if pat in low:
@@ -294,7 +348,7 @@ def detect_game(game_dir: str | Path) -> GameInfo:
     player_dll = root / "UnityPlayer.dll"
     arch_target = player_dll if player_dll.is_file() else exe
     arch = detect_pe_arch(arch_target) if arch_target and arch_target.is_file() else "x64"
-    unity_version = _probe_unity_version(root, data_dir) if is_unity else ""
+    unity_version = _probe_unity_version(root, data_dir, exe) if is_unity else ""
     name = exe.stem if exe else root.name
     protection_warning = detect_protection_markers(root) if is_unity else ""
     engine_hint = "" if is_unity else detect_non_unity_engine(root, exe)

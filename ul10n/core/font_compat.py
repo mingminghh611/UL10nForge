@@ -20,7 +20,6 @@ import gzip
 import hashlib
 import json
 from pathlib import Path
-import re
 import shutil
 import struct
 import tempfile
@@ -202,10 +201,12 @@ def inspect_game_font_profile(
         managed = data_dir / "Managed"
         if managed.is_dir():
             all_dll_names = {p.name.lower() for p in managed.iterdir() if p.is_file() and p.suffix.lower() == ".dll"}
-            # Only trim unused NGUI / FairyGUI hooks when a real Managed directory with Unity assemblies is present
+            # Only trim unused NGUI / FairyGUI / pre-2019 UIElements hooks when a real Managed directory is present
             if len(all_dll_names) >= 5:
                 has_ngui = any("ngui" in n for n in all_dll_names)
                 has_fairygui = any("fairygui" in n for n in all_dll_names)
+                if ver is not None and ver < (2019, 1, 0) and not any("uielements" in n for n in all_dll_names):
+                    has_ui_elements = False
                 for ac_name in ("Assembly-CSharp.dll", "Assembly-CSharp-firstpass.dll"):
                     ac_p = managed / ac_name
                     if (not has_ngui or not has_fairygui) and ac_p.is_file():

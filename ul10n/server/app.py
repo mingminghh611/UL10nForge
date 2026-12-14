@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import threading
@@ -25,11 +26,10 @@ from pydantic import BaseModel
 from ul10n import BUILD, VERSION
 from ul10n.core.exporter import export_entries_as_format
 from ul10n.core.fonts import get_font_option, list_fonts
-from ul10n.core.game_detector import detect_game, detect_protection_markers
+from ul10n.core.game_detector import detect_game
 from ul10n.core.hook_deployer import ensure_ascii_launch_dir, get_xuat_paths
 from ul10n.core.models import (
     AppSettings,
-    Entry,
     GameContext,
     STATUS_EDITED,
     STATUS_FAILED,
@@ -114,12 +114,37 @@ def _validate_api_base_url(url: str) -> str:
         ip = ipaddress.ip_address(host)
         mapped = getattr(ip, "ipv4_mapped", None)
         for cand in (ip, mapped):
-            if cand is not None and (cand.is_link_local or cand.is_unspecified or cand.is_multicast):
+            if cand is None:
+                continue
+            if (
+                cand.is_link_local
+                or cand.is_unspecified
+                or cand.is_multicast
+                or str(cand) in ("100.100.100.200", "fd00:ec2::254")
+                or (cand.version == 6 and cand.is_private and not cand.is_loopback)
+            ):
                 raise ValueError(f"拒绝访问受限地址：{host}")
     except ValueError as exc:
         if "拒绝访问受限地址" in str(exc):
             raise
     return raw
+
+
+def _validate_local_game_dir(raw_path: str) -> Path:
+    """Validate user-supplied game folder path and block UNC/device paths (prevents Windows SMB NTLM leaks)."""
+    cleaned = (raw_path or "").strip().strip('"').strip()
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="请填写游戏目录")
+    if re.search(r"[\x00-\x1f\x7f]", cleaned):
+        raise HTTPException(status_code=400, detail="游戏目录路径包含非法控制字符")
+    if cleaned.startswith(("\\\\", "//")):
+        raise HTTPException(status_code=400, detail="不支持网络共享路径（UNC）或系统设备路径，请选择本机磁盘目录")
+    p = Path(cleaned)
+    if p.suffix.lower() == ".exe" and p.is_file():
+        p = p.parent
+    if not p.is_dir():
+        raise HTTPException(status_code=400, detail="目录不存在，请粘贴游戏文件夹或游戏 .exe 的完整路径")
+    return p
 
 
 def _safe_parse_host(raw_host: str) -> str | None:
@@ -408,10 +433,17 @@ def create_app(
 
         response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
         if path == "/" or path.startswith("/static/"):
             response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
             response.headers["Pragma"] = "no-cache"
             response.headers.setdefault("X-Frame-Options", "DENY")
+            response.headers.setdefault(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data:; font-src 'self' data:; connect-src 'self'; "
+                "object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+            )
         return response
 
     web_dir = Path(__file__).resolve().parents[1] / "web"
@@ -499,7 +531,9 @@ def create_app(
 
     @app.post("/api/projects/pick-folder")
     async def pick_folder(req: PickFolderReq | None = None):
-        initial = req.game_dir.strip().strip('"') if req else ""
+        initial = req.game_dir.strip().strip('"').strip() if req else ""
+        if initial.startswith(("\\\\", "//")) or re.search(r"[\x00-\x1f\x7f]", initial):
+            initial = ""
         try:
             selected = await asyncio.to_thread(_pick_folder_native, initial)
         except (RuntimeError, ValueError) as exc:
@@ -508,14 +542,7 @@ def create_app(
 
     @app.post("/api/projects/open")
     async def open_project(req: OpenProjectReq):
-        raw_path = req.game_dir.strip().strip('"').strip()
-        if not raw_path:
-            raise HTTPException(status_code=400, detail="请填写游戏目录")
-        p = Path(raw_path)
-        if p.suffix.lower() == ".exe" and p.is_file():
-            p = p.parent
-        if not p.is_dir():
-            raise HTTPException(status_code=400, detail="目录不存在，请粘贴游戏文件夹或游戏 .exe 的完整路径")
+        p = _validate_local_game_dir(req.game_dir)
         project, import_stats = await asyncio.to_thread(svc.open_game_dir, str(p))
         store = svc.project_store(project.id)
         diag = await asyncio.to_thread(svc.get_project_diagnostics, project)
@@ -610,12 +637,37 @@ def create_app(
 
     @app.post("/api/projects/{project_id}/repair-hook")
     async def repair_project_hook(project_id: str):
-        """Force-refresh pristine font bundles, FontGuard DLLs, and safe XUAT config, then rotate stale log."""
+        """Force-refresh pristine font bundles, FontGuard DLLs, missing loader files, corrupt IL2CPP caches & logs."""
         project = svc.global_store.get_project(project_id)
         if not project:
             raise HTTPException(status_code=404, detail="项目不存在")
+        game_root = Path(project.game_dir).resolve()
+        pre_diag = await asyncio.to_thread(svc.get_project_diagnostics, project)
+        issue_codes = {i.get("code", "") for i in (pre_diag.get("issues") or [])}
+
+        # Clear corrupt IL2CPP interop/cache folders so next launch regenerates clean bindings
+        if "il2cpp_interop_corrupt" in issue_codes and game_root.is_dir():
+            cache_targets = (
+                [game_root / "MelonLoader" / "Il2CppAssemblies"]
+                if (project.loader or "bepinex").lower() == "melonloader"
+                else [game_root / "BepInEx" / "interop", game_root / "BepInEx" / "cache"]
+            )
+            for cdir in cache_targets:
+                try:
+                    if cdir.is_dir() and not cdir.is_symlink():
+                        resolved = cdir.resolve()
+                        if resolved != game_root and resolved.is_relative_to(game_root):
+                            shutil.rmtree(resolved, ignore_errors=True)
+                except OSError:
+                    pass
+
+        need_redeploy = (
+            (not project.hook_deployed)
+            or ("missing_loader_files" in issue_codes)
+            or ("arch_mismatch" in issue_codes)
+        )
         try:
-            if project.hook_deployed:
+            if not need_redeploy:
                 # Force font bundle re-sync by removing cached stamp before refresh
                 paths = get_xuat_paths(project.game_dir, project.loader)
                 stamp = paths["font_dir"] / ".ul10n_font_stamp"
@@ -632,7 +684,6 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
         # Archive stale loader log so resolved runtime warnings clear immediately after repair
-        game_root = Path(project.game_dir)
         log_path = (
             game_root / "MelonLoader" / "Latest.log"
             if (project.loader or "bepinex").lower() == "melonloader"
@@ -714,17 +765,7 @@ def create_app(
         project = svc.global_store.get_project(project_id)
         if not project:
             raise HTTPException(status_code=404, detail="项目不存在")
-        game_dir = Path(project.game_dir)
-        exe = game_dir / f"{project.name}.exe"
-        if not exe.is_file():
-            cands = [
-                p for p in sorted(game_dir.glob("*.exe"))
-                if "crashhandler" not in p.name.casefold() and "unins" not in p.name.casefold()
-            ]
-            exe = cands[0] if cands else None
-        if exe is None or not exe.is_file():
-            raise HTTPException(status_code=404, detail="未在游戏目录找到可执行程序（.exe）")
-
+        game_dir = Path(project.game_dir).resolve()
         info = detect_game(game_dir)
         if not info.is_unity:
             hint = f"（识别为 {info.engine_hint}）" if info.engine_hint else ""
@@ -732,6 +773,26 @@ def create_app(
                 status_code=400,
                 detail=f"当前目录不是 Unity 引擎游戏{hint}，UL10nForge 仅支持 Unity 游戏，无法注入实时汉化插件。",
             )
+        if info.arch == "arm64":
+            raise HTTPException(
+                status_code=400,
+                detail="检测到 ARM64 架构游戏，当前内置 BepInEx / MelonLoader 仅支持 Windows x64 / x86。",
+            )
+
+        exe: Path | None = None
+        if info.executable:
+            cand = Path(info.executable)
+            try:
+                if cand.is_file() and cand.suffix.lower() == ".exe" and cand.resolve().is_relative_to(game_dir):
+                    exe = cand
+            except OSError:
+                exe = None
+        if exe is None:
+            fallback_exe = game_dir / f"{project.name}.exe"
+            if fallback_exe.is_file():
+                exe = fallback_exe
+        if exe is None or not exe.is_file():
+            raise HTTPException(status_code=404, detail="未在游戏目录找到可执行程序（.exe）")
 
         # Auto-ensure hook is deployed, safe config refreshed & dictionary synced before launching
         auto_deployed = False

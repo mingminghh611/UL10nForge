@@ -137,28 +137,41 @@ def _detect_gpu_info() -> tuple[str | None, str]:
     except Exception:
         pass
 
-    # 2. Fallback probe for AMD / Intel GPUs via Windows PowerShell CIM
+    # 2. Zero-shell fallback probe for AMD / Intel / NVIDIA GPUs via Windows Registry display class
     if sys.platform == "win32":
         try:
-            out = subprocess.run(
-                [
-                    "powershell",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "(Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name)",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=3.5,
-                creationflags=flags,
-            )
-            if out.returncode == 0 and out.stdout.strip():
-                names = [ln.strip() for ln in out.stdout.splitlines() if ln.strip()]
-                # Prefer discrete NVIDIA/AMD/Intel Arc adapters over generic virtual display drivers
+            import winreg  # type: ignore[import-not-found]
+
+            key_path = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+            names: list[str] = []
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path) as root:
+                idx = 0
+                while True:
+                    try:
+                        sub = winreg.EnumKey(root, idx)
+                        idx += 1
+                    except OSError:
+                        break
+                    if not sub.isdigit():
+                        continue
+                    try:
+                        with winreg.OpenKey(root, sub) as sk:
+                            val, _ = winreg.QueryValueEx(sk, "DriverDesc")
+                            if isinstance(val, str) and val.strip():
+                                names.append(val.strip())
+                    except OSError:
+                        continue
+            if names:
+                # Prefer discrete NVIDIA/AMD/Intel Arc adapters over generic/virtual display drivers
                 filtered = [
                     n for n in names
-                    if not any(skip in n.casefold() for skip in ("microsoft basic", "virtual", "parsec", "oray", "sunlogin", "todesk"))
+                    if not any(
+                        skip in n.casefold()
+                        for skip in (
+                            "microsoft basic", "virtual", "parsec", "oray",
+                            "sunlogin", "todesk", "gameviewer", "mumu", "iddsample",
+                        )
+                    )
                 ]
                 ordered = filtered or names
                 for kw, vendor in (("nvidia", "nvidia"), ("radeon", "amd"), ("amd", "amd"), ("arc", "intel"), ("intel", "intel")):

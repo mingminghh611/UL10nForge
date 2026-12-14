@@ -141,11 +141,9 @@ def _sanitize_base_url(base_url: str) -> str:
 
 
 def _has_socksio() -> bool:
-    try:
-        import socksio  # noqa: F401
-        return True
-    except Exception:
-        return False
+    import importlib.util
+
+    return importlib.util.find_spec("socksio") is not None
 
 
 def _normalize_proxy_url(raw_url: str) -> str:
